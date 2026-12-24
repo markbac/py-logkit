@@ -32,13 +32,15 @@ flowchart TB
 
 ## Public API
 
-Everything in `ctxlogkit.__all__` is public. The rest of `log_setup.py` is private, marked by a leading
-underscore.
+Everything in `ctxlogkit.__all__` is public. The rest of `log_setup.py` and `web.py` is private,
+marked by a leading underscore.
 
 | Area | Names |
 | --- | --- |
 | Configuration | `setup_logging`, `shutdown_logging`, `setup_syslog_logger` (deprecated) |
 | Context | `set_log_context`, `clear_log_context`, `get_log_context`, `log_context`, `ContextualLoggerAdapter` |
+| Threads | `bind_context`, `ContextThreadPoolExecutor` |
+| Web (`web.py`) | `RequestIdMiddleware` (ASGI), `WSGIRequestIdMiddleware` (WSGI) |
 | Filters | `RedactionFilter`, `DEFAULT_REDACT_KEYS` |
 | Helpers | `log_exception`, `log_duration`, `tqdm_logging` |
 | Metadata | `__version__` |
@@ -80,13 +82,16 @@ Design points that follow from this:
 | Console, compact | `StreamHandler` | `logging.Formatter` with `[LEVEL] message` |
 | Console, JSON | `StreamHandler` | JSON formatter |
 | Text file | `RotatingFileHandler` or `TimedRotatingFileHandler` | `SmartFieldFormatter`, `no_color=True` |
-| JSON file | `RotatingFileHandler` | JSON formatter |
+| JSON file | `RotatingFileHandler` or `TimedRotatingFileHandler` | JSON formatter |
 | Syslog | `SysLogHandler` | `SmartFieldFormatter`, `no_color=True` |
 
-`SmartFieldFormatter` extends `colorlog.ColoredFormatter`. Before formatting it builds a `context`
-field containing only the values that are set, as `[key=value]`, so records without context carry no
-placeholder text. It removes that field again afterwards, because a record is shared between handlers
-and a leftover helper field would leak into JSON output.
+`SmartFieldFormatter` extends `colorlog.ColoredFormatter`. Before formatting it builds a
+`ctxlogkit_context` field containing only the values that are set, as `[key=value]`: the request
+fields, then the host fields (hidden on the console unless `show_host_fields=True`), then any other
+field from the context or `extra=`. Records without context carry no placeholder text. It removes
+that field again afterwards, because a record is shared between handlers and a leftover helper field
+would leak into JSON output. The helper fields are prefixed with `ctxlogkit_` so that they never
+clash with a field of the application's own, such as `context`.
 
 `colorlog` appends a reset code to every line, so the file and syslog formatters turn colour off
 explicitly. Console colour is enabled only when the stream is a terminal, `NO_COLOR` is unset and `TERM`
@@ -94,17 +99,18 @@ is not `dumb`, unless `FORCE_COLOR` is set.
 
 ## Context
 
-Context fields (`user_id`, `session_id`, `request_id`, `hostname`, `env`, `pid`) are applied in three
-layers. Later layers win.
+Context fields (`user_id`, `session_id`, `request_id`, `hostname`, `env`, `pid`, and any others the
+application sets) are applied in four layers. Later layers win.
 
 ```mermaid
 flowchart TB
     defaults["Defaults<br/>dash for ids, host name, APP_ENV, pid"]
-    global["Global context<br/>set_log_context and log_context"]
+    base["Process-wide context<br/>setup_logging(context=...)"]
+    global["Thread or task context<br/>set_log_context and log_context"]
     adapter["Adapter fields<br/>ContextualLoggerAdapter.with_context"]
     extra["extra= on the logging call"]
     record["Fields on the LogRecord"]
-    defaults --> global --> adapter --> extra --> record
+    defaults --> base --> global --> adapter --> extra --> record
 ```
 
 - `ContextualLoggerAdapter.process()` merges the layers into `extra`, so a record logged through an
@@ -114,7 +120,10 @@ flowchart TB
   already on the record, so adapter and `extra` values keep precedence.
 - The global context is stored in a `contextvars.ContextVar`. Unlike `threading.local`, it follows
   `asyncio` tasks, so concurrent requests on one thread do not overwrite each other. A new thread
-  starts with an empty context, and a task starts with a copy of its parent's.
+  starts with an empty context, and a task starts with a copy of its parent's. Fields that every
+  thread should see live in the process-wide layer, a plain dictionary under the variable.
+- Names that `logging.LogRecord` already uses are rejected when a context is set, because
+  `logging` would raise a `KeyError` on every call that passes them through `extra=`.
 - `log_context()` sets a new merged value and resets the variable with the token it got, so the
   previous context is restored exactly, even if the block raises, and blocks nest.
 - The host name is looked up once and cached, because it can be slow and never changes. `APP_ENV` and
@@ -166,11 +175,38 @@ sequenceDiagram
 `RedactionFilter` masks fields whose name contains a configured key and, optionally, text in the
 message that matches a regular expression. It works on a copy of nested containers so the caller's
 objects are not modified, and it is idempotent, because the same record passes through it once per
-handler. Standard `LogRecord` attributes are never masked. Tracebacks are not searched.
+handler. Standard `LogRecord` attributes are never masked. Tracebacks are not searched. It never
+raises: a field it cannot search is masked whole, because a filter that raises escapes into the
+application's logging call.
+
+### Carrying the context
+
+`log_context` is a class rather than a generator, so that as a decorator it can wrap coroutine
+functions in an `async` wrapper that keeps the fields until the coroutine finishes. Each decorated
+call enters a fresh instance, so concurrent calls never share the tokens they reset.
+
+`bind_context` captures `contextvars.copy_context()` when it is called and runs every call in a copy
+of that snapshot, because one `Context` cannot be entered by two threads at once.
+`ContextThreadPoolExecutor.submit` applies it to every task.
+
+The middleware in `web.py` wraps the application call in `log_context(request_id=...)`. For ASGI the
+application runs in the same task, so the context is simply active. For WSGI the response body may
+be produced after the application returns, so each `next()` on the body, and its `close()`, runs
+inside the context again.
+
+### Trace ids, captured exceptions and warnings
+
+`ContextFilter` reads the active OpenTelemetry span, if `opentelemetry-api` is installed, and adds
+`trace_id` and `span_id`. With `use_queue` this happens on the logging thread, where the span is.
+
+`capture_exceptions` and `capture_warnings` replace `sys.excepthook`, `threading.excepthook` and
+`warnings.showwarning`. `_hooks` records, per hook, the logger that installed it, the hook itself and
+what was there before. Resetting that logger restores the original, but only if the hook in place is
+still ours, so a hook someone installed later is left alone.
 
 ## Optional dependencies
 
-`colorlog` is required. `python-json-logger` and `tqdm` are optional extras, imported inside
+`colorlog` is required. `python-json-logger`, `tqdm` and `opentelemetry-api` are optional extras, imported inside
 `try`/`except ImportError` blocks so that importing `ctxlogkit` never fails because of them. Asking for
 JSON output without the library raises an `ImportError` that names the install command.
 
@@ -179,7 +215,7 @@ JSON output without the library raises an `ImportError` that names the install c
 | Difference | Handling |
 | --- | --- |
 | Import path (`pythonjsonlogger.json` from 3.1, `pythonjsonlogger.jsonlogger` before) | Try the new path, fall back to the old |
-| Field order and the `taskName` field | `_PylogkitJsonFormatter.process_log_record` drops internal fields and puts `timestamp`, `level`, `logger` and `message` first |
+| Field order and the `taskName` field | `_CtxlogkitJsonFormatter.process_log_record` drops internal fields and puts `timestamp`, `level`, `logger` and `message` first |
 | `rename_fields` for `asctime`, `levelname` and `name` | Passed explicitly, so the output keys are stable |
 
 CI runs the tests against the latest release, against 2.0.7, and with neither extra installed.

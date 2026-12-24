@@ -13,7 +13,7 @@ pytestmark = pytest.mark.json_logger
 def _json_lines(path, logger):
     for handler in logger.handlers:
         handler.flush()
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 def test_records_carry_timestamp_level_logger_and_message(tmp_path):

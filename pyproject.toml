@@ -30,7 +30,8 @@ dependencies = ["colorlog>=6.0.0"]
 [project.optional-dependencies]
 json = ["python-json-logger>=2.0.7"]
 progress = ["tqdm"]
-all = ["ctxlogkit[json,progress]"]
+otel = ["opentelemetry-api"]
+all = ["ctxlogkit[json,progress,otel]"]
 dev = ["pytest>=7", "pytest-cov", "ruff", "mypy", "build"]
 
 [project.urls]
@@ -51,7 +52,8 @@ include = ["ctxlogkit*"]
 testpaths = ["tests"]
 markers = [
     "json_logger: needs the optional python-json-logger package",
-    "extras: needs every optional extra (json and progress) installed",
+    "extras: needs every optional extra (json, progress and otel) installed",
+    "otel: needs the optional opentelemetry-api package",
 ]
 
 [tool.coverage.run]
@@ -88,5 +90,13 @@ warn_unused_ignores = true
 warn_redundant_casts = true
 
 [[tool.mypy.overrides]]
-module = ["tqdm", "colorlog", "colorlog.*", "pythonjsonlogger", "pythonjsonlogger.*"]
+module = [
+    "tqdm",
+    "colorlog",
+    "colorlog.*",
+    "pythonjsonlogger",
+    "pythonjsonlogger.*",
+    "opentelemetry",
+    "opentelemetry.*",
+]
 ignore_missing_imports = true

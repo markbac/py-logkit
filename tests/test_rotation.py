@@ -61,4 +61,29 @@ def test_parent_directories_are_created(tmp_path):
     for handler in logger.handlers:
         handler.flush()
 
-    assert "hello" in path.read_text()
+    assert "hello" in path.read_text(encoding="utf-8")
+
+
+def test_time_rotation_applies_to_the_json_file_too(tmp_path):
+    import pytest
+
+    pytest.importorskip("pythonjsonlogger")
+    logger = setup_logging(
+        "rot-time-json",
+        to_console=False,
+        to_json_file=True,
+        json_file_path=str(tmp_path / "app.json.log"),
+        rotation="time",
+    )
+    try:
+        assert [type(h) for h in logger.handlers] == [TimedRotatingFileHandler]
+    finally:
+        for handler in logger.handlers:
+            handler.close()
+
+
+def test_unknown_rotation_is_rejected(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError, match="rotation"):
+        setup_logging("rot-bad", to_console=False, rotation="daily")

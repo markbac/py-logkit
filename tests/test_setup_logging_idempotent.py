@@ -31,7 +31,7 @@ def test_repeated_setup_emits_one_line_per_record(tmp_path):
     for handler in logger.handlers:
         handler.flush()
 
-    assert path.read_text().count("once") == 1
+    assert path.read_text(encoding="utf-8").count("once") == 1
 
 
 def test_previous_handlers_are_closed(tmp_path):

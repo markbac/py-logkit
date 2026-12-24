@@ -25,18 +25,22 @@ Example::
 from __future__ import annotations
 
 import atexit
+import contextvars
 import copy
+import inspect
 import logging
 import os
 import queue
 import re
 import socket
 import sys
+import threading
 import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Sized
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sized
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from functools import cache, wraps
 from logging.handlers import (
     QueueHandler,
@@ -48,7 +52,7 @@ from logging.handlers import (
 from typing import IO, TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, MutableMapping
+    from collections.abc import MutableMapping
     from typing import TypeAlias
 
     # The helpers work with a plain logger and with a ContextualLoggerAdapter.
@@ -74,7 +78,7 @@ COLOUR_LINENO = "blue"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 FILE_FORMAT = (
     "%(asctime)s [%(levelname)s] [%(name)s] "
-    "[%(filename)s:%(lineno)d %(funcName)s()] %(context)s - %(message)s"
+    "[%(filename)s:%(lineno)d %(funcName)s()]%(ctxlogkit_context)s - %(message)s"
 )
 COMPACT_FORMAT = "[%(levelname)s] %(message)s"
 JSON_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
@@ -83,8 +87,8 @@ _JSON_FIELD_NAMES = {"asctime": "timestamp", "levelname": "level", "name": "logg
 _JSON_LEADING_FIELDS = ("timestamp", "level", "logger", "message")
 # Presentation details of the text formats, and ``taskName`` (new in
 # Python 3.12), which python-json-logger 2.x does not know to skip.
-_JSON_INTERNAL_FIELDS = ("emoji", "context", "taskName")
-SYSLOG_FORMAT = "%(name)s[%(process)d]: %(levelname)s %(context)s - %(message)s"
+_JSON_INTERNAL_FIELDS = ("ctxlogkit_emoji", "ctxlogkit_context", "taskName")
+SYSLOG_FORMAT = "%(name)s[%(process)d]: %(levelname)s%(ctxlogkit_context)s - %(message)s"
 
 # One colour per level, used for the level name and for the message text.
 _LEVEL_EMOJI = {
@@ -123,16 +127,59 @@ try:
 except ImportError:
     tqdm = None
 
+try:
+    from opentelemetry import trace as otel_trace
+except ImportError:
+    otel_trace = None  # type: ignore[assignment,unused-ignore]
+
 _log_context: ContextVar[dict[str, Any] | None] = ContextVar("ctxlogkit_log_context", default=None)
+
+# Process-wide fields, set by ``setup_logging(context=...)``. Every thread and
+# task sees them, underneath its own context.
+_base_context: dict[str, Any] = {}
+
+_STANDARD_RECORD_ATTRIBUTES = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
+    "message",
+    "asctime",
+    "taskName",
+}
+
+# Record attributes that ctxlogkit's own filters and formatters use.
+_INTERNAL_FIELDS = ("ctxlogkit_context", "ctxlogkit_emoji")
+
+_RESERVED_CONTEXT_KEYS = _STANDARD_RECORD_ATTRIBUTES | set(_INTERNAL_FIELDS)
+
+
+def _check_context_keys(fields: Mapping[str, Any]) -> None:
+    """Raise if a context field would overwrite a standard log record attribute.
+
+    ``logging`` refuses such names in ``extra=`` with a ``KeyError`` on every
+    call, so they are rejected once, where the context is set.
+
+    Raises:
+        ValueError: If a key of ``fields`` is reserved.
+    """
+    clashes = sorted(set(fields) & _RESERVED_CONTEXT_KEYS)
+    if clashes:
+        raise ValueError(
+            f"Context field names clash with LogRecord attributes: {', '.join(clashes)}. "
+            "Choose other names, for example with a prefix."
+        )
 
 
 def set_log_context(**kwargs: Any) -> None:
-    """Replace the global log context of the current thread or task with ``kwargs``.
+    """Replace the log context of the current thread or task with ``kwargs``.
 
     The context is stored in a :class:`contextvars.ContextVar`, so each thread
     and each :mod:`asyncio` task sees its own value. A new thread starts with
-    an empty context, and a task starts with a copy of its parent's.
+    an empty context, and a task starts with a copy of its parent's. Fields
+    that every thread should share belong in ``setup_logging(context=...)``.
+
+    Raises:
+        ValueError: If a field name clashes with a :class:`logging.LogRecord`
+            attribute, such as ``name`` or ``module``.
     """
+    _check_context_keys(kwargs)
     _log_context.set(dict(kwargs))
 
 
@@ -141,9 +188,8 @@ def clear_log_context() -> None:
     _log_context.set({})
 
 
-@contextmanager
-def log_context(**kwargs: Any) -> Iterator[None]:
-    """Add ``kwargs`` to the log context for the duration of a ``with`` block.
+class log_context:  # noqa: N801 - used like a function, as before
+    """Add fields to the log context for a ``with`` block or a function call.
 
     Fields are merged over the active context. On exit, including when the
     block raises, the previous context is restored exactly, so blocks nest and
@@ -152,14 +198,99 @@ def log_context(**kwargs: Any) -> Iterator[None]:
         with log_context(request_id="abc"):
             logger.info("handled")  # carries request_id="abc"
 
+        @log_context(job="nightly-import")
+        async def run_import():
+            logger.info("started")  # carries job="nightly-import"
+
+    It works as ``with`` and ``async with``, and decorates both plain and
+    ``async`` functions. A decorated coroutine function keeps the fields for
+    as long as it runs, not only until it returns its coroutine.
+
     Args:
         **kwargs: Fields to add to, or override in, the active context.
+
+    Raises:
+        ValueError: If a field name clashes with a :class:`logging.LogRecord`
+            attribute.
     """
-    token = _log_context.set({**(_log_context.get() or {}), **kwargs})
-    try:
-        yield
-    finally:
-        _log_context.reset(token)
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Check the fields; they are applied when the block is entered."""
+        _check_context_keys(kwargs)
+        self._fields = kwargs
+        self._tokens: list[Token[dict[str, Any] | None]] = []
+
+    def __enter__(self) -> None:
+        """Apply the fields."""
+        self._tokens.append(_log_context.set({**(_log_context.get() or {}), **self._fields}))
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Restore the context that was active before the block."""
+        _log_context.reset(self._tokens.pop())
+
+    async def __aenter__(self) -> None:
+        """Apply the fields, for ``async with``."""
+        self.__enter__()
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Restore the previous context, for ``async with``."""
+        self.__exit__()
+
+    def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
+        """Decorate ``func`` so that every call runs with the fields applied."""
+        fields = self._fields
+        if inspect.iscoroutinefunction(func):
+
+            @wraps(func)
+            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                # A fresh instance per call: concurrent calls must not share tokens.
+                with log_context(**fields):
+                    return await func(*args, **kwargs)
+
+            return async_wrapper  # type: ignore[return-value]
+
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            with log_context(**fields):
+                return func(*args, **kwargs)
+
+        return wrapper
+
+
+def bind_context(func: Callable[P, R]) -> Callable[P, R]:
+    """Return ``func`` wrapped to run with the context active now, wherever it is called.
+
+    A new thread starts with an empty log context. Wrap the function you hand
+    to it, so that its records carry the fields of the code that started it::
+
+        with log_context(request_id="abc"):
+            threading.Thread(target=bind_context(work)).start()
+
+    The context, every :class:`contextvars.ContextVar` included, is captured
+    when ``bind_context`` is called. Each call runs in its own copy of it, so
+    the wrapped function can be called from several threads at once.
+    """
+    captured = contextvars.copy_context()
+
+    @wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return captured.copy().run(func, *args, **kwargs)
+
+    return wrapper
+
+
+class ContextThreadPoolExecutor(ThreadPoolExecutor):
+    """Thread pool whose tasks run with the log context of the code that submitted them.
+
+    A drop-in replacement for :class:`concurrent.futures.ThreadPoolExecutor`::
+
+        with log_context(request_id="abc"), ContextThreadPoolExecutor() as pool:
+            pool.map(fetch, urls)  # records from fetch carry request_id="abc"
+    """
+
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
+        """Schedule ``fn`` to run with a copy of the caller's context."""
+        return super().submit(bind_context(fn), *args, **kwargs)
 
 
 @cache
@@ -175,13 +306,15 @@ def _hostname() -> str:
 def get_log_context() -> dict[str, Any]:
     """Return a copy of the active context, with defaults filled in.
 
-    Defaults are ``"-"`` for ``user_id``, ``session_id`` and ``request_id``,
-    plus the cached host name, the ``APP_ENV`` environment variable (``"dev"``
-    if unset) and the process id. ``APP_ENV`` and the process id are read on
+    The context of the current thread or task is laid over the process-wide
+    fields from ``setup_logging(context=...)``. Defaults are ``"-"`` for
+    ``user_id``, ``session_id`` and ``request_id``, plus the cached host
+    name, the ``APP_ENV`` environment variable (``"dev"`` if unset) and the
+    process id. ``APP_ENV`` and the process id are read on
     every call because they are cheap and may change (for example after a
     ``fork``).
     """
-    context = dict(_log_context.get() or {})
+    context = {**_base_context, **(_log_context.get() or {})}
     context.setdefault("user_id", "-")
     context.setdefault("session_id", "-")
     context.setdefault("request_id", "-")
@@ -191,39 +324,85 @@ def get_log_context() -> dict[str, Any]:
     return context
 
 
-class SmartFieldFormatter(colorlog.ColoredFormatter):  # type: ignore[misc,unused-ignore]
-    """Colour formatter that builds a compact ``%(context)s`` field.
+_REQUEST_FIELDS = ("user_id", "session_id", "request_id")
+_HOST_FIELDS = ("hostname", "env", "pid")
+_TRACE_FIELDS = ("trace_id", "span_id")
 
-    Only context values that are set (neither empty nor ``"-"``) are shown, as
-    ``[key=value]``, so records without context do not carry placeholder text.
+
+def _is_unset(value: Any) -> bool:
+    """Return whether a context value is a placeholder rather than real data."""
+    return value is None or (isinstance(value, str) and value in ("", "-"))
+
+
+class SmartFieldFormatter(colorlog.ColoredFormatter):  # type: ignore[misc,unused-ignore]
+    """Colour formatter that builds a compact ``%(ctxlogkit_context)s`` field.
+
+    The field lists the request fields (``user_id``, ``session_id``,
+    ``request_id``), then, if ``show_host_fields`` is true, ``hostname``,
+    ``env`` and ``pid``, then, if ``show_trace_fields`` is true, the
+    OpenTelemetry ``trace_id`` and ``span_id``, then every other field from
+    the context or ``extra=``, each as ``[key=value]``. Values that are unset (``None``,
+    empty or ``"-"``) are left out, so records without context carry no
+    placeholder text. A non-empty field starts with a space, so layouts put
+    it straight after the preceding text and get no double space without it.
+
+    Args:
+        *args: Passed to :class:`colorlog.ColoredFormatter`.
+        show_host_fields: Include ``hostname``, ``env`` and ``pid``.
+        show_trace_fields: Include ``trace_id`` and ``span_id``.
+        **kwargs: Passed to :class:`colorlog.ColoredFormatter`.
     """
 
+    def __init__(
+        self,
+        *args: Any,
+        show_host_fields: bool = True,
+        show_trace_fields: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """Create the formatter."""
+        super().__init__(*args, **kwargs)
+        self._show_host_fields = show_host_fields
+        self._show_trace_fields = show_trace_fields
+
+    def _context_text(self, record: logging.LogRecord) -> str:
+        """Return the ``[key=value]`` text for the context fields of ``record``."""
+        known = _REQUEST_FIELDS + _HOST_FIELDS + _TRACE_FIELDS
+        names = list(_REQUEST_FIELDS)
+        if self._show_host_fields:
+            names.extend(_HOST_FIELDS)
+        if self._show_trace_fields:
+            names.extend(_TRACE_FIELDS)
+        names.extend(
+            name
+            for name in record.__dict__
+            if name not in _STANDARD_RECORD_ATTRIBUTES
+            and name not in _INTERNAL_FIELDS
+            and name not in known
+        )
+        parts = []
+        for name in names:
+            value = getattr(record, name, None)
+            if not _is_unset(value):
+                parts.append(f"[{name}={value}]")
+        return "".join(f" {part}" for part in parts)
+
     def format(self, record: logging.LogRecord) -> str:
-        """Format ``record`` after adding the ``%(context)s`` field to it."""
-        for key in ["user_id", "session_id", "request_id", "hostname", "env", "pid"]:
-            if not hasattr(record, key):
-                setattr(record, key, "")
-
-        field_map = {
-            key: getattr(record, key)
-            for key in ("user_id", "session_id", "request_id", "hostname", "env", "pid")
-        }
-
-        dynamic_fields = []
-        for k, v in field_map.items():
-            if v and v != "-":
-                dynamic_fields.append(f"[{k}={v}]")
-
-        record.context = " ".join(dynamic_fields)
+        """Format ``record`` after adding the ``%(ctxlogkit_context)s`` field to it."""
+        record.ctxlogkit_context = self._context_text(record)
+        if not hasattr(record, "ctxlogkit_emoji"):
+            record.ctxlogkit_emoji = ""
         try:
             return str(super().format(record))
         finally:
             # The record is shared with the other handlers. Leaving the text
             # layout's helper field behind would leak it into JSON output.
-            delattr(record, "context")
+            delattr(record, "ctxlogkit_context")
 
 
-def _build_console_formatter(stream: IO[str] | None = None) -> SmartFieldFormatter:
+def _build_console_formatter(
+    stream: IO[str] | None = None, show_host_fields: bool = False
+) -> SmartFieldFormatter:
     """Return the coloured, verbose formatter used for console output.
 
     Colour is switched off automatically when ``stream`` is not a terminal,
@@ -234,15 +413,20 @@ def _build_console_formatter(stream: IO[str] | None = None) -> SmartFieldFormatt
     Args:
         stream: The stream the formatted text is written to, used to detect
             whether it is a terminal. ``None`` skips that check.
+        show_host_fields: Show ``hostname``, ``env`` and ``pid``. They are
+            off by default on the console, where they rarely change.
+
+    Trace ids are never shown on the console: they are long, and they are
+    for finding a record in a log store, which reads the file or JSON.
     """
     return SmartFieldFormatter(
         fmt=f"%({COLOUR_TIMESTAMP})s%(asctime)s%(reset)s "
-        "[%(log_color)s%(levelname)s%(emoji)s%(reset)s] "
+        "[%(log_color)s%(levelname)s%(ctxlogkit_emoji)s%(reset)s] "
         f"[%({COLOUR_MODULE_NAME})s%(name)s%(reset)s] "
         f"%({COLOUR_FILENAME})s%(filename)s%(reset)s::"
         f"%({COLOUR_FUNCTION})s%(funcName)s%(reset)s():"
-        f"%({COLOUR_LINENO})s%(lineno)d%(reset)s "
-        f"%({COLOUR_CONTEXT_LABEL})s%(context)s%(reset)s - "
+        f"%({COLOUR_LINENO})s%(lineno)d%(reset)s"
+        f"%({COLOUR_CONTEXT_LABEL})s%(ctxlogkit_context)s%(reset)s - "
         "%(log_color)s%(message)s%(reset)s",
         datefmt=DATE_FORMAT,
         log_colors=_LEVEL_COLOURS,
@@ -251,6 +435,8 @@ def _build_console_formatter(stream: IO[str] | None = None) -> SmartFieldFormatt
         reset=True,
         stream=stream,
         no_color=os.environ.get("TERM") == "dumb",
+        show_host_fields=show_host_fields,
+        show_trace_fields=False,
     )
 
 
@@ -261,16 +447,22 @@ class ContextFilter(logging.Filter):
     ``extra=`` or by :class:`ContextualLoggerAdapter`) take precedence over
     the global context.
 
+    When ``opentelemetry-api`` is installed and a span is active, the record
+    also gets ``trace_id`` (32 hex digits) and ``span_id`` (16 hex digits),
+    so log lines can be matched to traces.
+
     Args:
-        use_emoji: Set ``record.emoji`` to the level's emoji (preceded by a
+        use_emoji: Set ``record.ctxlogkit_emoji`` to the level's emoji (preceded by a
             space, so that it lines up after the level name). When false the
             field is empty.
+        trace_ids: Add the OpenTelemetry trace and span ids.
     """
 
-    def __init__(self, use_emoji: bool = True) -> None:
-        """Create the filter, optionally without level emoji."""
+    def __init__(self, use_emoji: bool = True, trace_ids: bool = True) -> None:
+        """Create the filter, optionally without level emoji or trace ids."""
         super().__init__()
         self._use_emoji = use_emoji
+        self._trace_ids = trace_ids and otel_trace is not None
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Add the context fields and emoji to ``record`` and accept it."""
@@ -278,7 +470,14 @@ class ContextFilter(logging.Filter):
         for k, v in context.items():
             if not hasattr(record, k):
                 setattr(record, k, v)
-        record.emoji = (
+        if self._trace_ids:
+            span_context = otel_trace.get_current_span().get_span_context()
+            if span_context.is_valid:
+                if not hasattr(record, "trace_id"):
+                    record.trace_id = f"{span_context.trace_id:032x}"
+                if not hasattr(record, "span_id"):
+                    record.span_id = f"{span_context.span_id:016x}"
+        record.ctxlogkit_emoji = (
             f" {_LEVEL_EMOJI[record.levelname]}"
             if self._use_emoji and record.levelname in _LEVEL_EMOJI
             else ""
@@ -298,12 +497,6 @@ DEFAULT_REDACT_KEYS: tuple[str, ...] = (
 )
 """Field names worth masking in most applications, for ``redact_keys=``."""
 
-_STANDARD_RECORD_ATTRIBUTES = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
-    "message",
-    "asctime",
-    "taskName",
-}
-
 
 class RedactionFilter(logging.Filter):
     """Mask secrets in a record's extra fields and, optionally, in its message.
@@ -316,8 +509,11 @@ class RedactionFilter(logging.Filter):
     never modified. Masking is idempotent, which makes it safe for a record to
     pass through the filter once per handler.
 
-    Message text is only touched when ``patterns`` are given. Tracebacks are
-    not searched.
+    Message arguments are searched the same way, so the password in
+    ``logger.info("login %s", {"password": "x"})`` is masked. A secret passed
+    as a plain string argument has no name to match, so only ``patterns``
+    can catch it. Message text is only touched when ``patterns`` are given.
+    Tracebacks are not searched.
 
     Args:
         keys: Field names to mask, for example :data:`DEFAULT_REDACT_KEYS`.
@@ -349,24 +545,56 @@ class RedactionFilter(logging.Filter):
             return {
                 k: self._mask if self._is_secret(k) else self._clean(v) for k, v in value.items()
             }
+        if isinstance(value, tuple) and hasattr(value, "_fields"):  # a namedtuple
+            return type(value)(
+                *(
+                    self._mask if self._is_secret(field) else self._clean(item)
+                    for field, item in zip(value._fields, value, strict=True)
+                )
+            )
         if isinstance(value, (list, tuple)):
-            return type(value)(self._clean(v) for v in value)
+            items = [self._clean(v) for v in value]
+            try:
+                return type(value)(items)
+            except TypeError:  # a subclass with its own constructor signature
+                return tuple(items) if isinstance(value, tuple) else items
         return value
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Mask ``record`` in place and accept it."""
-        if self._patterns:
-            message = record.getMessage()
-            redacted = message
-            for pattern in self._patterns:
-                redacted = pattern.sub(self._mask, redacted)
-            if redacted != message:
-                record.msg = redacted
+        """Mask ``record`` in place and accept it.
+
+        The filter never raises: a field that cannot be searched is masked as
+        a whole, and message arguments that cannot be searched are dropped
+        from the message, because logging must not crash the application.
+        """
+        if self._keys and record.args:
+            try:
+                record.args = self._clean(record.args)
+            except Exception:
+                record.msg = f"{record.msg} [arguments hidden: redaction failed]"
                 record.args = None
+        if self._patterns:
+            try:
+                message = record.getMessage()
+            except Exception:
+                message = None  # formatting fails later anyway, and logging reports it
+            if message is not None:
+                redacted = message
+                for pattern in self._patterns:
+                    redacted = pattern.sub(self._mask, redacted)
+                if redacted != message:
+                    record.msg = redacted
+                    record.args = None
         for name, value in list(record.__dict__.items()):
-            if name in _STANDARD_RECORD_ATTRIBUTES:
+            if name in _STANDARD_RECORD_ATTRIBUTES or name in _INTERNAL_FIELDS:
                 continue
-            record.__dict__[name] = self._mask if self._is_secret(name) else self._clean(value)
+            if self._is_secret(name):
+                record.__dict__[name] = self._mask
+                continue
+            try:
+                record.__dict__[name] = self._clean(value)
+            except Exception:
+                record.__dict__[name] = self._mask
         return True
 
 
@@ -383,8 +611,15 @@ class ContextualLoggerAdapter(_AdapterBase):
     """
 
     def __init__(self, logger: logging.Logger, extra: Mapping[str, Any] | None = None) -> None:
-        """Wrap ``logger``, optionally with fields private to this adapter."""
-        super().__init__(logger, dict(extra or {}))
+        """Wrap ``logger``, optionally with fields private to this adapter.
+
+        Raises:
+            ValueError: If a field name clashes with a :class:`logging.LogRecord`
+                attribute.
+        """
+        fields = dict(extra or {})
+        _check_context_keys(fields)
+        super().__init__(logger, fields)
 
     def process(
         self, msg: Any, kwargs: MutableMapping[str, Any]
@@ -456,6 +691,83 @@ def _reset_logger(logger: logging.Logger) -> None:
         logger.removeHandler(handler)
         handler.close()
     _stop_listener(logger)
+    _release_hooks(logger.name)
+
+
+# Hooks installed by ``capture_exceptions`` and ``capture_warnings``: for each
+# kind, the logger that owns it, our hook, and what was there before.
+_hooks: dict[str, tuple[str, Any, Any]] = {}
+
+_HOOK_ATTRIBUTES: dict[str, tuple[Any, str]] = {
+    "excepthook": (sys, "excepthook"),
+    "threading": (threading, "excepthook"),
+    "warnings": (warnings, "showwarning"),
+}
+
+
+def _install_hook(kind: str, logger: logging.Logger, hook: Any) -> Any:
+    """Install ``hook`` for ``kind`` on behalf of ``logger`` and return the original."""
+    owner, attribute = _HOOK_ATTRIBUTES[kind]
+    original = _hooks[kind][2] if kind in _hooks else getattr(owner, attribute)
+    setattr(owner, attribute, hook)
+    _hooks[kind] = (logger.name, hook, original)
+    return original
+
+
+def _release_hooks(logger_name: str) -> None:
+    """Put back the hooks that ``logger_name`` installed, unless someone replaced them."""
+    for kind, (name, hook, original) in list(_hooks.items()):
+        if name != logger_name:
+            continue
+        owner, attribute = _HOOK_ATTRIBUTES[kind]
+        if getattr(owner, attribute) is hook:
+            setattr(owner, attribute, original)
+        del _hooks[kind]
+
+
+def _capture_exceptions(logger: logging.Logger) -> None:
+    """Log uncaught exceptions of the main thread and of other threads through ``logger``."""
+    original_excepthook: Callable[..., Any] = sys.excepthook
+
+    def excepthook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            original_excepthook(exc_type, exc, tb)
+            return
+        logger.critical("Uncaught exception", exc_info=(exc_type, exc, tb))
+
+    original_excepthook = _install_hook("excepthook", logger, excepthook)
+
+    def thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        name = args.thread.name if args.thread is not None else "unknown"
+        logger.critical(
+            "Uncaught exception in thread %s",
+            name,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),  # type: ignore[arg-type]
+        )
+
+    _install_hook("threading", logger, thread_excepthook)
+
+
+def _capture_warnings(logger: logging.Logger) -> None:
+    """Log :mod:`warnings` through ``logger`` instead of printing them."""
+    original_showwarning: Callable[..., Any] = warnings.showwarning
+
+    def showwarning(
+        message: Warning | str,
+        category: type[Warning],
+        filename: str,
+        lineno: int,
+        file: IO[str] | None = None,
+        line: str | None = None,
+    ) -> None:
+        if file is not None:  # an explicit destination, as logging.captureWarnings does
+            original_showwarning(message, category, filename, lineno, file, line)
+            return
+        logger.warning("%s:%s: %s: %s", filename, lineno, category.__name__, message)
+
+    original_showwarning = _install_hook("warnings", logger, showwarning)
 
 
 def shutdown_logging() -> None:
@@ -474,7 +786,7 @@ def shutdown_logging() -> None:
 
 if JsonFormatter is not None:
 
-    class _PylogkitJsonFormatter(JsonFormatter):  # type: ignore[misc,unused-ignore]
+    class _CtxlogkitJsonFormatter(JsonFormatter):  # type: ignore[misc,unused-ignore]
         """JSON formatter with a stable field set and order.
 
         python-json-logger 2.x and later versions differ in the order of the
@@ -502,7 +814,7 @@ def _build_json_formatter() -> logging.Formatter:
     """
     if JsonFormatter is None:
         raise ImportError("JSON output needs 'python-json-logger': pip install python-json-logger")
-    return _PylogkitJsonFormatter(
+    return _CtxlogkitJsonFormatter(
         JSON_FORMAT,
         datefmt=JSON_DATE_FORMAT,
         rename_fields=_JSON_FIELD_NAMES,
@@ -520,6 +832,18 @@ def _prepare_log_file(path: str, overwrite: bool) -> None:
 
 
 _LOG_FORMATS = ("pretty", "compact", "json", "auto")
+_ROTATIONS = ("size", "time")
+
+
+def _rotating_file_handler(
+    path: str, rotation: str, max_bytes: int, backup_count: int
+) -> RotatingFileHandler | TimedRotatingFileHandler:
+    """Return a UTF-8 file handler that rotates by size or at midnight."""
+    if rotation == "time":
+        return TimedRotatingFileHandler(
+            path, when="midnight", backupCount=backup_count, encoding="utf-8"
+        )
+    return RotatingFileHandler(path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
 
 
 def _resolve_environment(
@@ -599,6 +923,11 @@ def setup_logging(
     use_queue: bool = False,
     redact_keys: Iterable[str] | None = None,
     redact_patterns: Iterable[str | re.Pattern[str]] | None = None,
+    show_host_fields: bool = False,
+    trace_ids: bool = True,
+    levels: Mapping[str, str | int] | None = None,
+    capture_exceptions: bool = False,
+    capture_warnings: bool = False,
 ) -> logging.Logger:
     """Configure and return a logger with console, file, JSON and syslog output.
 
@@ -642,10 +971,14 @@ def setup_logging(
             chooses the layout: ``pretty`` (the default), ``compact``,
             ``json``, or ``auto`` for pretty output on a terminal and JSON
             otherwise.
-        rotation: ``"size"`` or ``"time"`` file rotation.
+        rotation: ``"size"`` or ``"time"`` (at midnight) rotation of the
+            plain-text and JSON log files.
         max_bytes: Rotation size for size-based rotation.
         backup_count: Number of rotated files to keep.
-        context: Initial global log context (see :func:`set_log_context`).
+        context: Process-wide context fields, seen by every thread and task
+            underneath their own context (see :func:`set_log_context`).
+            Passing it replaces the fields of an earlier call; ``{}`` clears
+            them. ``None`` leaves them as they are.
         propagate: Whether records also reach the handlers of parent loggers.
             Defaults to ``False`` because this function installs its own
             handlers, and propagating would duplicate every record when an
@@ -671,6 +1004,22 @@ def setup_logging(
             example :data:`DEFAULT_REDACT_KEYS`. See :class:`RedactionFilter`.
         redact_patterns: Regular expressions whose matches are masked in the
             message text.
+        show_host_fields: Show ``hostname``, ``env`` and ``pid`` in the
+            verbose console layout. The plain-text file and syslog always show
+            them, and JSON always includes them.
+        trace_ids: Add ``trace_id`` and ``span_id`` from the active
+            OpenTelemetry span, when ``opentelemetry-api`` is installed. They
+            appear in the file, syslog and JSON outputs, not on the console.
+        levels: Levels for other loggers, usually noisy libraries, for
+            example ``{"urllib3": "WARNING"}``. Each named logger gets that
+            level wherever its records go.
+        capture_exceptions: Log uncaught exceptions, in the main thread and in
+            other threads, at CRITICAL level with their traceback through this
+            logger, in place of Python's printout. ``KeyboardInterrupt`` is left
+            to Python. Calling ``setup_logging()`` again for this logger
+            without it restores the previous hooks.
+        capture_warnings: Log :mod:`warnings` at WARNING level through this
+            logger, in place of printing them to ``stderr``.
 
     Returns:
         The configured :class:`logging.Logger`.
@@ -678,15 +1027,22 @@ def setup_logging(
     Raises:
         ImportError: If JSON output is requested but ``python-json-logger`` is
             not installed.
-        ValueError: If ``LOG_FORMAT`` holds an unknown value.
+        ValueError: If ``LOG_FORMAT`` or ``rotation`` holds an unknown value,
+            or a ``context`` field name clashes with a
+            :class:`logging.LogRecord` attribute.
     """
+    if rotation not in _ROTATIONS:
+        raise ValueError(f"rotation must be one of {', '.join(_ROTATIONS)}, got {rotation!r}")
+    if context is not None:
+        _check_context_keys(context)
     logger = logging.getLogger(name)
     logger.setLevel(logging.DEBUG)  # set to DEBUG globally; control per handler
     _reset_logger(logger)
     logger.propagate = propagate
 
-    if context:
-        set_log_context(**context)
+    if context is not None:
+        _base_context.clear()
+        _base_context.update(context)
 
     stream = console_stream if console_stream is not None else sys.stdout
     to_file, file_path, level, mode, use_json = _resolve_environment(
@@ -697,7 +1053,7 @@ def setup_logging(
     elif mode == "compact":
         formatter = logging.Formatter(COMPACT_FORMAT, datefmt=DATE_FORMAT)
     else:
-        formatter = _build_console_formatter(stream)
+        formatter = _build_console_formatter(stream, show_host_fields)
 
     handlers: list[logging.Handler] = []
 
@@ -709,15 +1065,7 @@ def setup_logging(
 
     if to_file and file_path:
         _prepare_log_file(file_path, overwrite)
-        file_handler: RotatingFileHandler | TimedRotatingFileHandler
-        if rotation == "time":
-            file_handler = TimedRotatingFileHandler(
-                file_path, when="midnight", backupCount=backup_count, encoding="utf-8"
-            )
-        else:
-            file_handler = RotatingFileHandler(
-                file_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
-            )
+        file_handler = _rotating_file_handler(file_path, rotation, max_bytes, backup_count)
         file_handler.setLevel((file_level or level).upper())
         file_formatter = SmartFieldFormatter(FILE_FORMAT, datefmt=DATE_FORMAT, no_color=True)
         file_handler.setFormatter(file_formatter)
@@ -726,9 +1074,7 @@ def setup_logging(
     if to_json_file and json_file_path:
         json_formatter = _build_json_formatter()
         _prepare_log_file(json_file_path, overwrite)
-        json_handler = RotatingFileHandler(
-            json_file_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
-        )
+        json_handler = _rotating_file_handler(json_file_path, rotation, max_bytes, backup_count)
         json_handler.setLevel((json_level or level).upper())
         json_handler.setFormatter(json_formatter)
         handlers.append(json_handler)
@@ -740,7 +1086,7 @@ def setup_logging(
         syslog_handler.setFormatter(syslog_formatter)
         handlers.append(syslog_handler)
 
-    filters: list[logging.Filter] = [ContextFilter(use_emoji=use_emoji)]
+    filters: list[logging.Filter] = [ContextFilter(use_emoji=use_emoji, trace_ids=trace_ids)]
     if redact_keys or redact_patterns:
         filters.append(RedactionFilter(redact_keys or (), redact_patterns or ()))
     if use_queue:
@@ -750,6 +1096,15 @@ def setup_logging(
             for log_filter in filters:
                 handler.addFilter(log_filter)
             logger.addHandler(handler)
+
+    for other_name, other_level in (levels or {}).items():
+        logging.getLogger(other_name).setLevel(
+            other_level.upper() if isinstance(other_level, str) else other_level
+        )
+    if capture_exceptions:
+        _capture_exceptions(logger)
+    if capture_warnings:
+        _capture_warnings(logger)
 
     return logger
 
@@ -781,9 +1136,10 @@ def log_exception(logger: LoggerLike, msg: str) -> None:
     """Log ``msg`` at ERROR level with the current exception's traceback.
 
     Call it from inside an ``except`` block. It is a thin wrapper around
-    :meth:`logging.Logger.exception`.
+    :meth:`logging.Logger.exception`. The record carries the caller's file,
+    function and line, not this function's.
     """
-    logger.exception(msg)
+    logger.exception(msg, stacklevel=2)
 
 
 def setup_syslog_logger(
@@ -812,22 +1168,98 @@ def setup_syslog_logger(
     )
 
 
-def log_duration(
-    logger: LoggerLike, level: str = "info"
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Return a decorator that logs how long the decorated function takes.
+class _Duration:
+    """Timer returned by :func:`log_duration`: a decorator and a context manager."""
+
+    def __init__(self, logger: LoggerLike, level: int, name: str | None) -> None:
+        self._logger = logger
+        self._level = level
+        self._name = name
+        self._starts: list[float] = []
+
+    def _emit(self, label: str, failed: bool, start: float, stacklevel: int) -> None:
+        duration = time.perf_counter() - start
+        outcome = "failed after" if failed else "took"
+        self._logger.log(
+            self._level,
+            "%s %s %.4f seconds",
+            label,
+            outcome,
+            duration,
+            stacklevel=stacklevel + 1,
+        )
+
+    def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
+        """Decorate ``func``, a plain or an ``async`` function."""
+        label = self._name or func.__name__
+        if inspect.iscoroutinefunction(func):
+
+            @wraps(func)
+            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                start = time.perf_counter()
+                failed = False
+                try:
+                    return await func(*args, **kwargs)
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    # stacklevel=2 attributes the record to the code that called
+                    # the decorated function rather than to this wrapper.
+                    self._emit(label, failed, start, stacklevel=2)
+
+            return async_wrapper  # type: ignore[return-value]
+
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            start = time.perf_counter()
+            failed = False
+            try:
+                return func(*args, **kwargs)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                self._emit(label, failed, start, stacklevel=2)
+
+        return wrapper
+
+    def __enter__(self) -> None:
+        """Start timing a ``with`` block."""
+        self._starts.append(time.perf_counter())
+
+    def __exit__(self, exc_type: type[BaseException] | None, *rest: object) -> None:
+        """Log how long the block took, attributed to the ``with`` statement."""
+        self._emit(self._name or "block", exc_type is not None, self._starts.pop(), stacklevel=2)
+
+
+def log_duration(logger: LoggerLike, level: str = "info", name: str | None = None) -> _Duration:
+    """Log how long a function, or a ``with`` block, takes.
+
+    Use it as a decorator, on plain and ``async`` functions, or as a context
+    manager::
+
+        @log_duration(logger)
+        async def fetch(): ...        # "fetch took 0.2500 seconds"
+
+        with log_duration(logger, name="import"):
+            run_import()              # "import took 1.2000 seconds"
 
     The duration is measured with :func:`time.perf_counter`, a monotonic clock,
-    and is logged even when the function raises (the exception is re-raised
-    unchanged).
+    and is logged even when the code raises, as ``failed after`` (the
+    exception is re-raised unchanged). For a coroutine function the time runs
+    until the coroutine finishes, not until it is created. The record carries
+    the location of the call, or of the ``with`` statement.
 
     Args:
         logger: Logger, or adapter, used for the message.
         level: Level name for the message, for example ``"debug"``. It is
-            checked when the decorator is created, not on the first call.
+            checked when ``log_duration`` is called, not on the first use.
+        name: Label for the message. Defaults to the function's name, or to
+            ``"block"`` for a ``with`` block.
 
     Returns:
-        A decorator for functions.
+        An object that is both a decorator and a context manager.
 
     Raises:
         ValueError: If ``level`` is not a known logging level name.
@@ -835,53 +1267,98 @@ def log_duration(
     numeric_level = logging.getLevelName(level.upper())
     if not isinstance(numeric_level, int):
         raise ValueError(f"Unknown logging level: {level!r}")
-
-    def decorator(func: Callable[P, R]) -> Callable[P, R]:
-        @wraps(func)
-        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            start = time.perf_counter()
-            outcome = "took"
-            try:
-                return func(*args, **kwargs)
-            except BaseException:
-                outcome = "failed after"
-                raise
-            finally:
-                duration = time.perf_counter() - start
-                logger.log(numeric_level, "%s %s %.4f seconds", func.__name__, outcome, duration)
-
-        return wrapper
-
-    return decorator
+    return _Duration(logger, numeric_level, name)
 
 
-def tqdm_logging(iterable: Iterable[T], logger: LoggerLike, level: str = "info") -> Iterator[T]:
+class _TqdmStream:
+    """Stream that prints through ``tqdm.write`` so log lines do not break a bar."""
+
+    def __init__(self, stream: IO[str]) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        tqdm.write(text, file=self._stream, end="")
+        return len(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
+@contextmanager
+def _console_through_tqdm(logger: LoggerLike) -> Iterator[None]:
+    """Route the console handlers of ``logger`` through ``tqdm.write`` for a while.
+
+    Only the stream of each handler is swapped, so its level, filters
+    (context, redaction) and formatter keep working.
+    """
+    base = logger.logger if isinstance(logger, logging.LoggerAdapter) else logger
+    swapped: list[tuple[logging.StreamHandler[IO[str]], IO[str]]] = []
+    for handler in base.handlers:
+        if isinstance(handler, logging.StreamHandler) and not isinstance(
+            handler, logging.FileHandler
+        ):
+            original = handler.setStream(_TqdmStream(handler.stream))
+            if original is not None:
+                swapped.append((handler, original))
+    try:
+        yield
+    finally:
+        for handler, original in swapped:
+            handler.setStream(original)
+
+
+def tqdm_logging(
+    iterable: Iterable[T],
+    logger: LoggerLike,
+    level: str = "info",
+    every: int | None = None,
+    desc: str | None = None,
+) -> Iterator[T]:
     """Yield the items of ``iterable`` while reporting progress.
 
-    When tqdm is installed a progress bar is shown. Otherwise one
-    ``Progress: n/total`` message is logged per item (``Progress: n`` if the
-    iterable has no length, for example a generator).
+    When tqdm is installed a progress bar is shown, and records logged to
+    the console through ``logger`` while it runs are printed above the bar
+    instead of breaking it. Otherwise ``Progress: n/total`` is logged every
+    ``every`` items and for the last one (``Progress: n`` if the iterable has
+    no length, for example a generator, with a final ``Progress: n (done)``).
 
     Args:
         iterable: Any iterable to loop over.
-        logger: Logger used for the fallback progress messages.
+        logger: Logger, or adapter, for the fallback progress messages and
+            whose console output is kept clear of the bar.
         level: Name of the logger method used for those messages.
+        every: Items between fallback messages. Defaults to a tenth of the
+            length, so about ten messages, or to 100 without a length.
+        desc: Label for the progress bar, and in place of ``Progress`` in the
+            fallback messages.
 
     Yields:
         The items of ``iterable``, unchanged and in order.
+
+    Raises:
+        ValueError: If ``every`` is less than 1.
     """
+    if every is not None and every < 1:
+        raise ValueError(f"every must be at least 1, got {every}")
     if tqdm:
-        yield from tqdm(iterable)
+        with _console_through_tqdm(logger):
+            yield from tqdm(iterable, **({"desc": desc} if desc else {}))
         return
 
     log = getattr(logger, level)
+    label = desc or "Progress"
     total = len(iterable) if isinstance(iterable, Sized) else None
+    step = every or (max(1, -(-total // 10)) if total is not None else 100)
+    index = 0
     for index, item in enumerate(iterable, 1):
         if total is None:
-            log("Progress: %d", index)
-        else:
-            log("Progress: %d/%d", index, total)
+            if index % step == 0:
+                log("%s: %d", label, index)
+        elif index % step == 0 or index == total:
+            log("%s: %d/%d", label, index, total)
         yield item
+    if total is None and index % step != 0:
+        log("%s: %d (done)", label, index)
 
 
 # Example usage
