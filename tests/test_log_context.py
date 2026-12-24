@@ -2,6 +2,8 @@
 
 import socket
 
+import pytest
+
 from ctxlogkit import get_log_context, set_log_context
 from ctxlogkit.log_setup import _hostname
 
@@ -165,3 +167,61 @@ def test_set_log_context_copies_its_arguments():
     get_log_context()["user_id"] = "mallory"
 
     assert get_log_context()["user_id"] == "alice"
+
+
+def test_setup_logging_context_reaches_other_threads():
+    """``context=`` is process-wide; ``set_log_context`` stays per thread."""
+    import threading
+
+    from ctxlogkit import setup_logging
+
+    setup_logging("ctx-base", to_console=False, context={"service": "billing"})
+    set_log_context(user_id="main")
+    seen = {}
+
+    def worker():
+        seen.update(get_log_context())
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    assert seen["service"] == "billing"
+    assert seen["user_id"] == "-"
+
+
+def test_thread_context_overrides_the_process_wide_context():
+    from ctxlogkit import setup_logging
+
+    setup_logging("ctx-base-override", to_console=False, context={"user_id": "svc"})
+    set_log_context(user_id="alice")
+
+    assert get_log_context()["user_id"] == "alice"
+
+
+def test_setup_logging_context_is_replaced_and_cleared():
+    from ctxlogkit import setup_logging
+
+    setup_logging("ctx-base-replace", to_console=False, context={"a": 1})
+    setup_logging("ctx-base-replace", to_console=False)
+    assert get_log_context()["a"] == 1
+
+    setup_logging("ctx-base-replace", to_console=False, context={})
+    assert "a" not in get_log_context()
+
+
+@pytest.mark.parametrize("name", ["name", "module", "message", "ctxlogkit_context"])
+def test_reserved_field_names_are_rejected_everywhere(name):
+    import logging
+
+    from ctxlogkit import ContextualLoggerAdapter, log_context, setup_logging
+
+    with pytest.raises(ValueError, match=name):
+        set_log_context(**{name: "x"})
+    with pytest.raises(ValueError, match=name):
+        with log_context(**{name: "x"}):
+            pass
+    with pytest.raises(ValueError, match=name):
+        ContextualLoggerAdapter(logging.getLogger("ctx-reserved")).with_context(**{name: "x"})
+    with pytest.raises(ValueError, match=name):
+        setup_logging("ctx-reserved", to_console=False, context={name: "x"})

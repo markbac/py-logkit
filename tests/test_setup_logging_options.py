@@ -32,8 +32,8 @@ def test_overwrite_truncates_existing_files(tmp_path):
     logger.info("fresh")
     _flush(logger)
 
-    assert "stale" not in plain.read_text() + jsonl.read_text()
-    assert "fresh" in plain.read_text()
+    assert "stale" not in plain.read_text(encoding="utf-8") + jsonl.read_text(encoding="utf-8")
+    assert "fresh" in plain.read_text(encoding="utf-8")
 
 
 def test_append_is_the_default(tmp_path):
@@ -45,8 +45,8 @@ def test_append_is_the_default(tmp_path):
     logger.info("added")
     _flush(logger)
 
-    assert plain.read_text().startswith("kept\n")
-    assert "added" in plain.read_text()
+    assert plain.read_text(encoding="utf-8").startswith("kept\n")
+    assert "added" in plain.read_text(encoding="utf-8")
 
 
 @pytest.mark.json_logger
@@ -82,7 +82,7 @@ def test_json_file_contains_valid_json_lines(tmp_path):
     logger.info("hello")
     _flush(logger)
 
-    assert json.loads(path.read_text().strip())["message"] == "hello"
+    assert json.loads(path.read_text(encoding="utf-8").strip())["message"] == "hello"
 
 
 @pytest.mark.parametrize("option", [{"use_json": True}, {"to_json_file": True}])

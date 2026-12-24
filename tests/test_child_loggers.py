@@ -43,6 +43,6 @@ def test_child_logger_records_reach_the_json_file(tmp_path):
     for handler in logger.handlers:
         handler.flush()
 
-    record = json.loads(path.read_text().strip())
+    record = json.loads(path.read_text(encoding="utf-8").strip())
     assert record["request_id"] == "req-9"
     assert record["logger"] == "child-json.sub"

@@ -80,13 +80,16 @@ Design points that follow from this:
 | Console, compact | `StreamHandler` | `logging.Formatter` with `[LEVEL] message` |
 | Console, JSON | `StreamHandler` | JSON formatter |
 | Text file | `RotatingFileHandler` or `TimedRotatingFileHandler` | `SmartFieldFormatter`, `no_color=True` |
-| JSON file | `RotatingFileHandler` | JSON formatter |
+| JSON file | `RotatingFileHandler` or `TimedRotatingFileHandler` | JSON formatter |
 | Syslog | `SysLogHandler` | `SmartFieldFormatter`, `no_color=True` |
 
-`SmartFieldFormatter` extends `colorlog.ColoredFormatter`. Before formatting it builds a `context`
-field containing only the values that are set, as `[key=value]`, so records without context carry no
-placeholder text. It removes that field again afterwards, because a record is shared between handlers
-and a leftover helper field would leak into JSON output.
+`SmartFieldFormatter` extends `colorlog.ColoredFormatter`. Before formatting it builds a
+`ctxlogkit_context` field containing only the values that are set, as `[key=value]`: the request
+fields, then the host fields (hidden on the console unless `show_host_fields=True`), then any other
+field from the context or `extra=`. Records without context carry no placeholder text. It removes
+that field again afterwards, because a record is shared between handlers and a leftover helper field
+would leak into JSON output. The helper fields are prefixed with `ctxlogkit_` so that they never
+clash with a field of the application's own, such as `context`.
 
 `colorlog` appends a reset code to every line, so the file and syslog formatters turn colour off
 explicitly. Console colour is enabled only when the stream is a terminal, `NO_COLOR` is unset and `TERM`
@@ -94,17 +97,18 @@ is not `dumb`, unless `FORCE_COLOR` is set.
 
 ## Context
 
-Context fields (`user_id`, `session_id`, `request_id`, `hostname`, `env`, `pid`) are applied in three
-layers. Later layers win.
+Context fields (`user_id`, `session_id`, `request_id`, `hostname`, `env`, `pid`, and any others the
+application sets) are applied in four layers. Later layers win.
 
 ```mermaid
 flowchart TB
     defaults["Defaults<br/>dash for ids, host name, APP_ENV, pid"]
-    global["Global context<br/>set_log_context and log_context"]
+    base["Process-wide context<br/>setup_logging(context=...)"]
+    global["Thread or task context<br/>set_log_context and log_context"]
     adapter["Adapter fields<br/>ContextualLoggerAdapter.with_context"]
     extra["extra= on the logging call"]
     record["Fields on the LogRecord"]
-    defaults --> global --> adapter --> extra --> record
+    defaults --> base --> global --> adapter --> extra --> record
 ```
 
 - `ContextualLoggerAdapter.process()` merges the layers into `extra`, so a record logged through an
@@ -114,7 +118,10 @@ flowchart TB
   already on the record, so adapter and `extra` values keep precedence.
 - The global context is stored in a `contextvars.ContextVar`. Unlike `threading.local`, it follows
   `asyncio` tasks, so concurrent requests on one thread do not overwrite each other. A new thread
-  starts with an empty context, and a task starts with a copy of its parent's.
+  starts with an empty context, and a task starts with a copy of its parent's. Fields that every
+  thread should see live in the process-wide layer, a plain dictionary under the variable.
+- Names that `logging.LogRecord` already uses are rejected when a context is set, because
+  `logging` would raise a `KeyError` on every call that passes them through `extra=`.
 - `log_context()` sets a new merged value and resets the variable with the token it got, so the
   previous context is restored exactly, even if the block raises, and blocks nest.
 - The host name is looked up once and cached, because it can be slow and never changes. `APP_ENV` and

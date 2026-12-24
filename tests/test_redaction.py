@@ -166,3 +166,63 @@ def test_masking_happens_before_records_are_queued(tmp_path):
     shutdown_logging()
 
     assert "TOKEN-1" not in path.read_text(encoding="utf-8")
+
+
+def test_named_tuples_are_searched_without_raising():
+    """A namedtuple cannot be rebuilt from one iterable; that used to crash the caller."""
+    from collections import namedtuple
+
+    Login = namedtuple("Login", "user password")
+    record = _record(attempt=Login("alice", "hunter2"))
+
+    RedactionFilter(["password"]).filter(record)
+
+    assert record.attempt == Login("alice", "***")
+
+
+def test_tuple_subclass_with_its_own_constructor_falls_back_to_a_tuple():
+    class Pair(tuple):
+        def __new__(cls, a, b):
+            return super().__new__(cls, (a, b))
+
+    record = _record(pair=Pair({"token": "x"}, 2))
+
+    RedactionFilter(["token"]).filter(record)
+
+    assert record.pair == ({"token": "***"}, 2)
+
+
+def test_a_field_that_cannot_be_searched_is_masked_instead_of_raising():
+    loop = {}
+    loop["self"] = loop  # endless nesting
+    record = _record(state=loop)
+
+    assert RedactionFilter(["token"]).filter(record) is True
+    assert record.state == "***"
+
+
+def test_logging_a_named_tuple_with_redaction_does_not_raise(capsys):
+    from collections import namedtuple
+
+    point = namedtuple("Point", "x y")
+    logger = setup_logging("redact-nt", mode="compact", redact_keys=DEFAULT_REDACT_KEYS)
+
+    logger.info("ok", extra={"point": point(1, 2)})
+
+    assert "ok" in capsys.readouterr().out
+
+
+def test_secrets_in_message_arguments_are_masked():
+    record = _record("login %s", ({"password": "hunter2", "user": "alice"},))
+
+    RedactionFilter(["password"]).filter(record)
+
+    assert record.getMessage() == "login {'password': '***', 'user': 'alice'}"
+
+
+def test_mapping_message_arguments_are_masked():
+    record = _record("%(user)s %(password)s", ({"user": "alice", "password": "hunter2"},))
+
+    RedactionFilter(["password"]).filter(record)
+
+    assert record.getMessage() == "alice ***"

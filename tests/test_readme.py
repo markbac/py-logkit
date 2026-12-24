@@ -8,7 +8,7 @@ import pytest
 
 from ctxlogkit import setup_logging
 
-README = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+README = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
 
 
 def _python_blocks():
@@ -24,8 +24,8 @@ def test_quick_start_and_context_examples_run(tmp_path, monkeypatch):
     for block in _python_blocks()[:2]:
         exec(compile(block, "README.md", "exec"), namespace)
 
-    assert (tmp_path / "logs" / "app.log").read_text()
-    assert (tmp_path / "logs" / "app.json.log").read_text()
+    assert (tmp_path / "logs" / "app.log").read_text(encoding="utf-8")
+    assert (tmp_path / "logs" / "app.json.log").read_text(encoding="utf-8")
 
 
 def test_every_setup_logging_argument_is_documented():

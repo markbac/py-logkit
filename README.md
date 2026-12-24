@@ -65,8 +65,8 @@ log.with_context(user_id="bob").warning("Payment retry")
 The console shows (colours omitted here):
 
 ```text
-2026-10-03 11:42:25 [INFO ℹ️] [shop.checkout] checkout.py::<module>():9 [user_id=alice] [request_id=req-42] [hostname=vm] [env=dev] [pid=2705] - Order accepted
-2026-10-03 11:42:25 [WARNING ⚠️] [shop.checkout] checkout.py::<module>():10 [user_id=bob] [request_id=req-42] [hostname=vm] [env=dev] [pid=2705] - Payment retry
+2026-10-03 11:42:25 [INFO ℹ️] [shop.checkout] checkout.py::<module>():9 [user_id=alice] [request_id=req-42] - Order accepted
+2026-10-03 11:42:25 [WARNING ⚠️] [shop.checkout] checkout.py::<module>():10 [user_id=bob] [request_id=req-42] - Payment retry
 ```
 
 and `logs/app.json.log` receives one JSON object per line:
@@ -79,7 +79,8 @@ and `logs/app.json.log` receives one JSON object per line:
 ## Context fields
 
 Every record carries these fields. Values that are not set are shown as `-` in JSON and are
-left out of the text layouts.
+left out of the text layouts. The console leaves out `hostname`, `env` and `pid` unless you pass
+`show_host_fields=True`; the plain-text file and syslog always show them.
 
 | Field        | Default                              |
 | ------------ | ------------------------------------ |
@@ -90,13 +91,20 @@ left out of the text layouts.
 | `env`        | the `APP_ENV` environment variable, or `dev` |
 | `pid`        | the process id                       |
 
-Context is applied in three layers. Later layers win:
+Any other field you set, such as `tenant`, is carried too: it appears in JSON and, as
+`[tenant=acme]`, in the text layouts. Field names that `logging.LogRecord` already uses (`name`,
+`module`, `message` and so on) are refused with a `ValueError` when the context is set.
 
-1. The global context of the current thread or `asyncio` task: `set_log_context(**fields)`,
+Context is applied in four layers. Later layers win:
+
+1. Process-wide fields from `setup_logging(context={...})`, seen by every thread and task. Use
+   them for values that hold for the whole process, such as a service name.
+2. The context of the current thread or `asyncio` task: `set_log_context(**fields)`,
    `clear_log_context()`, `get_log_context()` and the `log_context(**fields)` context manager.
-2. The fields of a `ContextualLoggerAdapter`, added with `log.with_context(**fields)`.
+   A new thread starts without it.
+3. The fields of a `ContextualLoggerAdapter`, added with `log.with_context(**fields)`.
    This returns a new adapter and never changes the global context.
-3. `extra={...}` passed to an individual logging call.
+4. `extra={...}` passed to an individual logging call.
 
 ```python
 set_log_context(user_id="alice")
@@ -146,11 +154,12 @@ log.info("outside")              # carries neither
 | `syslog_address` | `("localhost", 514)` | A `(host, port)` tuple (UDP) or a Unix socket path such as `"/dev/log"`. |
 | `syslog_facility` | `SysLogHandler.LOG_USER` | Syslog facility. |
 | `syslog_level` | `None` | Syslog level, defaulting to `level`. |
-| `rotation` | `"size"` | `"size"` rotates at `max_bytes`, `"time"` rotates the plain-text file at midnight. |
+| `rotation` | `"size"` | `"size"` rotates the plain-text and JSON files at `max_bytes`, `"time"` rotates them at midnight. Any other value raises `ValueError`. |
 | `max_bytes` | `5 * 1024 * 1024` | Size at which size-based rotation happens. |
 | `backup_count` | `2` | Number of rotated files to keep. |
 | `overwrite` | `False` | Truncate the plain-text and JSON files at start-up instead of appending. |
-| `context` | `None` | Initial global context, as a dictionary. |
+| `context` | `None` | Process-wide context fields, seen by every thread. Replaces those of an earlier call; `{}` clears them. |
+| `show_host_fields` | `False` | Show `hostname`, `env` and `pid` in the verbose console layout. |
 | `propagate` | `False` | Let records also reach the handlers of parent loggers. |
 
 Things worth knowing:
@@ -182,7 +191,11 @@ logger.info("calling the API with Bearer abc123", extra={"api_token": "abc123"})
 
 - Field names match case-insensitively by substring, so `token` also masks `access_token`.
 - Fields from `extra=`, `ContextualLoggerAdapter` and the global context are covered, including
-  nested dictionaries and lists. The objects you pass in are not modified.
+  nested dictionaries, lists, tuples and named tuples. The objects you pass in are not modified.
+- Message arguments are searched the same way, so `logger.info("login %s", {"password": "x"})`
+  is masked. A secret passed as a plain string argument has no field name to match, so only
+  `redact_patterns` can catch it.
+- The filter never raises into your code: a field it cannot search is masked as a whole.
 - Tracebacks are not searched, so keep secrets out of exception messages.
 - The same filter is available as `RedactionFilter` for handlers you attach yourself.
 
@@ -247,8 +260,12 @@ except ValueError:
     log_exception(logger, "risky() failed")      # ERROR with traceback
 
 for order in tqdm_logging(orders, logger):       # progress bar if tqdm is installed,
-    process(order)                               # otherwise "Progress: n/total" log lines
+    process(order)                               # otherwise about ten "Progress: n/total" lines
 ```
+
+Both `log_duration` and `log_exception` record your code's file, function and line, not the
+helper's. While the progress bar runs, console records from `logger` are printed above it instead
+of breaking it. Without tqdm, pass `every=` to choose how often progress is logged.
 
 ## Development
 

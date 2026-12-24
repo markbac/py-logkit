@@ -4,7 +4,7 @@ from importlib.util import find_spec
 
 import pytest
 
-from ctxlogkit import clear_log_context
+from ctxlogkit import clear_log_context, log_setup
 
 _HAS_JSON_LOGGER = find_spec("pythonjsonlogger") is not None
 _HAS_TQDM = find_spec("tqdm") is not None
@@ -24,7 +24,9 @@ def pytest_collection_modifyitems(items):
 
 @pytest.fixture(autouse=True)
 def _isolated_log_context():
-    """Start and finish every test with an empty global log context."""
+    """Start and finish every test with an empty log context, in both layers."""
     clear_log_context()
+    log_setup._base_context.clear()
     yield
     clear_log_context()
+    log_setup._base_context.clear()

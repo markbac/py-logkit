@@ -72,3 +72,30 @@ def test_preserves_function_metadata():
 
     assert documented.__name__ == "documented"
     assert documented.__doc__ == "Docstring."
+
+
+def test_record_points_at_the_caller_not_the_wrapper(caplog):
+    @log_duration(LOGGER)
+    def work():
+        return None
+
+    with caplog.at_level(logging.INFO, logger=LOGGER.name):
+        work()
+
+    (record,) = caplog.records
+    assert record.filename == "test_log_duration.py"
+    assert record.funcName == "test_record_points_at_the_caller_not_the_wrapper"
+
+
+def test_record_points_at_the_caller_through_an_adapter(caplog):
+    from ctxlogkit import ContextualLoggerAdapter
+
+    @log_duration(ContextualLoggerAdapter(LOGGER))
+    def work():
+        return None
+
+    with caplog.at_level(logging.INFO, logger=LOGGER.name):
+        work()
+
+    (record,) = caplog.records
+    assert record.funcName == "test_record_points_at_the_caller_through_an_adapter"

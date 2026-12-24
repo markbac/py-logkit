@@ -6,7 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Fixed
+
+- Redaction no longer crashes the logging call when a field holds a named tuple, or another
+  container it cannot rebuild. The filter now never raises: a field it cannot search is masked
+  as a whole.
+- `log_duration` and `log_exception` records carry the caller's file, function and line instead
+  of those of the helper inside ctxlogkit.
+- `setup_logging(context=...)` fields now reach every thread. They form a process-wide layer under
+  the per-thread context of `set_log_context`, instead of being set in the calling thread only.
+- Context field names that clash with `LogRecord` attributes (`name`, `module`, `message`, ...)
+  are refused with a `ValueError` where the context is set. Through an adapter they used to make
+  every logging call raise `KeyError`.
+- `rotation="time"` now applies to the JSON file as well as the plain-text file. An unknown
+  `rotation` value raises `ValueError` instead of silently rotating by size.
+- Application fields named `context` or `emoji` are no longer dropped from JSON output. The
+  formatter's own helper fields are now called `ctxlogkit_context` and `ctxlogkit_emoji`.
+- Text layouts no longer show a double space before ` - ` when a record has no context.
+- The test suite reads files as UTF-8, so it passes on Windows.
+
 ### Changed
+
+- The verbose console layout leaves out `hostname`, `env` and `pid`. Pass
+  `show_host_fields=True` to show them. The plain-text file, syslog and JSON keep them.
+- Text layouts show every context field, such as `[tenant=acme]`, not only the six built-in ones.
+- Redaction also searches message arguments, so `logger.info("login %s", {"password": "x"})` is
+  masked.
+- With tqdm installed, `tqdm_logging` prints console records from the logger above the progress
+  bar instead of breaking it. Without tqdm it logs about ten progress lines rather than one per
+  item; `every=` sets the interval.
+- CI tests Python 3.10 as well as 3.14.
 
 - **Breaking:** the project is renamed from `pylogkit` to `ctxlogkit`, for both the distribution
   and the import package. The old name on PyPI belongs to an unrelated project. Replace
