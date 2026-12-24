@@ -8,13 +8,15 @@ from ctxlogkit import clear_log_context, log_setup
 
 _HAS_JSON_LOGGER = find_spec("pythonjsonlogger") is not None
 _HAS_TQDM = find_spec("tqdm") is not None
+_HAS_OTEL = find_spec("opentelemetry") is not None
 
 
 def pytest_collection_modifyitems(items):
     """Skip tests that need optional extras which are not installed."""
     unavailable = {
         "json_logger": not _HAS_JSON_LOGGER,
-        "extras": not (_HAS_JSON_LOGGER and _HAS_TQDM),
+        "extras": not (_HAS_JSON_LOGGER and _HAS_TQDM and _HAS_OTEL),
+        "otel": not _HAS_OTEL,
     }
     for item in items:
         for marker, missing in unavailable.items():

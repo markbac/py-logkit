@@ -39,6 +39,7 @@ or from a clone:
 pip install .              # console and file logging
 pip install ".[json]"      # adds JSON output (python-json-logger)
 pip install ".[progress]"  # adds tqdm progress bars to tqdm_logging()
+pip install ".[otel]"      # adds OpenTelemetry trace and span ids to records
 pip install ".[all]"       # everything optional
 ```
 
@@ -127,6 +128,51 @@ with log_context(request_id="abc"):
 log.info("outside")              # carries neither
 ```
 
+It also decorates functions, `async` ones included, and works with `async with`:
+
+```python
+@log_context(job="nightly-import")
+async def run_import():
+    log.info("started")          # carries job=nightly-import for the whole run
+```
+
+### Web requests
+
+`RequestIdMiddleware` (ASGI) and `WSGIRequestIdMiddleware` (WSGI) give every request a `request_id`.
+They take it from the `X-Request-ID` header, or make a random one, set it in the log context for
+the whole request and send it back in the response header. They need no extra packages.
+
+```python
+from ctxlogkit import RequestIdMiddleware, WSGIRequestIdMiddleware
+
+app = RequestIdMiddleware(app)                          # FastAPI, Starlette, Django ASGI, ...
+flask_app.wsgi_app = WSGIRequestIdMiddleware(flask_app.wsgi_app)   # Flask, Django WSGI, ...
+```
+
+Both take `header=` (another header name), `trust_incoming=False` (always generate the id here),
+`echo=False` (no response header) and `generate=` (your own id function). An incoming id is only used
+if it is 1 to 200 printable characters without spaces, so a client cannot forge log fields with it.
+
+### Threads
+
+A new thread starts with an empty context. `bind_context` and `ContextThreadPoolExecutor` carry the
+current one across:
+
+```python
+from ctxlogkit import ContextThreadPoolExecutor, bind_context
+
+with log_context(request_id="abc"):
+    threading.Thread(target=bind_context(work)).start()     # work's records carry request_id
+    with ContextThreadPoolExecutor() as pool:
+        pool.map(fetch, urls)                               # so do fetch's
+```
+
+### Trace ids
+
+With the `otel` extra installed, every record logged inside an OpenTelemetry span gets `trace_id`
+and `span_id`, so a log store can link log lines to traces. They appear in JSON, the plain-text file
+and syslog, not on the console. Pass `trace_ids=False` to leave them out.
+
 ## Configuring `setup_logging()`
 
 `setup_logging()` returns a standard `logging.Logger`. Every argument is optional.
@@ -160,6 +206,10 @@ log.info("outside")              # carries neither
 | `overwrite` | `False` | Truncate the plain-text and JSON files at start-up instead of appending. |
 | `context` | `None` | Process-wide context fields, seen by every thread. Replaces those of an earlier call; `{}` clears them. |
 | `show_host_fields` | `False` | Show `hostname`, `env` and `pid` in the verbose console layout. |
+| `trace_ids` | `True` | Add OpenTelemetry `trace_id` and `span_id` when the `otel` extra is installed. |
+| `levels` | `None` | Levels for other loggers, for example `{"urllib3": "WARNING"}` to quiet a noisy library. |
+| `capture_exceptions` | `False` | Log uncaught exceptions, in any thread, at CRITICAL with the traceback. |
+| `capture_warnings` | `False` | Log `warnings.warn(...)` messages at WARNING instead of printing them. |
 | `propagate` | `False` | Let records also reach the handlers of parent loggers. |
 
 Things worth knowing:
@@ -170,6 +220,9 @@ Things worth knowing:
   logger also has handlers and you want records there too.
 - Asking for JSON output without `python-json-logger` installed raises an `ImportError` with an
   install hint.
+- `capture_exceptions` replaces `sys.excepthook` and `threading.excepthook`, and
+  `capture_warnings` replaces `warnings.showwarning`. Calling `setup_logging()` again for the same
+  logger without them puts the previous hooks back. `KeyboardInterrupt` is left to Python.
 
 ### Redacting secrets
 
@@ -254,13 +307,20 @@ from ctxlogkit import log_duration, log_exception, tqdm_logging
 def import_orders():
     ...                    # logs "import_orders took 0.1234 seconds", even if it raises
 
+@log_duration(logger)
+async def fetch():
+    ...                    # timed until the coroutine finishes
+
+with log_duration(logger, name="reindex"):
+    reindex()              # logs "reindex took 2.5000 seconds"
+
 try:
     risky()
 except ValueError:
     log_exception(logger, "risky() failed")      # ERROR with traceback
 
-for order in tqdm_logging(orders, logger):       # progress bar if tqdm is installed,
-    process(order)                               # otherwise about ten "Progress: n/total" lines
+for order in tqdm_logging(orders, logger, desc="Orders"):   # progress bar if tqdm is installed,
+    process(order)                                          # otherwise about ten "Orders: n/total" lines
 ```
 
 Both `log_duration` and `log_exception` record your code's file, function and line, not the

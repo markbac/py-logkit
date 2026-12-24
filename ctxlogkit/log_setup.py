@@ -25,18 +25,22 @@ Example::
 from __future__ import annotations
 
 import atexit
+import contextvars
 import copy
+import inspect
 import logging
 import os
 import queue
 import re
 import socket
 import sys
+import threading
 import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Sized
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sized
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from functools import cache, wraps
 from logging.handlers import (
     QueueHandler,
@@ -48,7 +52,7 @@ from logging.handlers import (
 from typing import IO, TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, MutableMapping
+    from collections.abc import MutableMapping
     from typing import TypeAlias
 
     # The helpers work with a plain logger and with a ContextualLoggerAdapter.
@@ -123,6 +127,11 @@ try:
 except ImportError:
     tqdm = None
 
+try:
+    from opentelemetry import trace as otel_trace
+except ImportError:
+    otel_trace = None  # type: ignore[assignment,unused-ignore]
+
 _log_context: ContextVar[dict[str, Any] | None] = ContextVar("ctxlogkit_log_context", default=None)
 
 # Process-wide fields, set by ``setup_logging(context=...)``. Every thread and
@@ -179,9 +188,8 @@ def clear_log_context() -> None:
     _log_context.set({})
 
 
-@contextmanager
-def log_context(**kwargs: Any) -> Iterator[None]:
-    """Add ``kwargs`` to the log context for the duration of a ``with`` block.
+class log_context:  # noqa: N801 - used like a function, as before
+    """Add fields to the log context for a ``with`` block or a function call.
 
     Fields are merged over the active context. On exit, including when the
     block raises, the previous context is restored exactly, so blocks nest and
@@ -190,6 +198,14 @@ def log_context(**kwargs: Any) -> Iterator[None]:
         with log_context(request_id="abc"):
             logger.info("handled")  # carries request_id="abc"
 
+        @log_context(job="nightly-import")
+        async def run_import():
+            logger.info("started")  # carries job="nightly-import"
+
+    It works as ``with`` and ``async with``, and decorates both plain and
+    ``async`` functions. A decorated coroutine function keeps the fields for
+    as long as it runs, not only until it returns its coroutine.
+
     Args:
         **kwargs: Fields to add to, or override in, the active context.
 
@@ -197,12 +213,84 @@ def log_context(**kwargs: Any) -> Iterator[None]:
         ValueError: If a field name clashes with a :class:`logging.LogRecord`
             attribute.
     """
-    _check_context_keys(kwargs)
-    token = _log_context.set({**(_log_context.get() or {}), **kwargs})
-    try:
-        yield
-    finally:
-        _log_context.reset(token)
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Check the fields; they are applied when the block is entered."""
+        _check_context_keys(kwargs)
+        self._fields = kwargs
+        self._tokens: list[Token[dict[str, Any] | None]] = []
+
+    def __enter__(self) -> None:
+        """Apply the fields."""
+        self._tokens.append(_log_context.set({**(_log_context.get() or {}), **self._fields}))
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Restore the context that was active before the block."""
+        _log_context.reset(self._tokens.pop())
+
+    async def __aenter__(self) -> None:
+        """Apply the fields, for ``async with``."""
+        self.__enter__()
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Restore the previous context, for ``async with``."""
+        self.__exit__()
+
+    def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
+        """Decorate ``func`` so that every call runs with the fields applied."""
+        fields = self._fields
+        if inspect.iscoroutinefunction(func):
+
+            @wraps(func)
+            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                # A fresh instance per call: concurrent calls must not share tokens.
+                with log_context(**fields):
+                    return await func(*args, **kwargs)
+
+            return async_wrapper  # type: ignore[return-value]
+
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            with log_context(**fields):
+                return func(*args, **kwargs)
+
+        return wrapper
+
+
+def bind_context(func: Callable[P, R]) -> Callable[P, R]:
+    """Return ``func`` wrapped to run with the context active now, wherever it is called.
+
+    A new thread starts with an empty log context. Wrap the function you hand
+    to it, so that its records carry the fields of the code that started it::
+
+        with log_context(request_id="abc"):
+            threading.Thread(target=bind_context(work)).start()
+
+    The context, every :class:`contextvars.ContextVar` included, is captured
+    when ``bind_context`` is called. Each call runs in its own copy of it, so
+    the wrapped function can be called from several threads at once.
+    """
+    captured = contextvars.copy_context()
+
+    @wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return captured.copy().run(func, *args, **kwargs)
+
+    return wrapper
+
+
+class ContextThreadPoolExecutor(ThreadPoolExecutor):
+    """Thread pool whose tasks run with the log context of the code that submitted them.
+
+    A drop-in replacement for :class:`concurrent.futures.ThreadPoolExecutor`::
+
+        with log_context(request_id="abc"), ContextThreadPoolExecutor() as pool:
+            pool.map(fetch, urls)  # records from fetch carry request_id="abc"
+    """
+
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
+        """Schedule ``fn`` to run with a copy of the caller's context."""
+        return super().submit(bind_context(fn), *args, **kwargs)
 
 
 @cache
@@ -238,6 +326,7 @@ def get_log_context() -> dict[str, Any]:
 
 _REQUEST_FIELDS = ("user_id", "session_id", "request_id")
 _HOST_FIELDS = ("hostname", "env", "pid")
+_TRACE_FIELDS = ("trace_id", "span_id")
 
 
 def _is_unset(value: Any) -> bool:
@@ -250,8 +339,9 @@ class SmartFieldFormatter(colorlog.ColoredFormatter):  # type: ignore[misc,unuse
 
     The field lists the request fields (``user_id``, ``session_id``,
     ``request_id``), then, if ``show_host_fields`` is true, ``hostname``,
-    ``env`` and ``pid``, then every other field from the context or
-    ``extra=``, each as ``[key=value]``. Values that are unset (``None``,
+    ``env`` and ``pid``, then, if ``show_trace_fields`` is true, the
+    OpenTelemetry ``trace_id`` and ``span_id``, then every other field from
+    the context or ``extra=``, each as ``[key=value]``. Values that are unset (``None``,
     empty or ``"-"``) are left out, so records without context carry no
     placeholder text. A non-empty field starts with a space, so layouts put
     it straight after the preceding text and get no double space without it.
@@ -259,20 +349,30 @@ class SmartFieldFormatter(colorlog.ColoredFormatter):  # type: ignore[misc,unuse
     Args:
         *args: Passed to :class:`colorlog.ColoredFormatter`.
         show_host_fields: Include ``hostname``, ``env`` and ``pid``.
+        show_trace_fields: Include ``trace_id`` and ``span_id``.
         **kwargs: Passed to :class:`colorlog.ColoredFormatter`.
     """
 
-    def __init__(self, *args: Any, show_host_fields: bool = True, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        show_host_fields: bool = True,
+        show_trace_fields: bool = True,
+        **kwargs: Any,
+    ) -> None:
         """Create the formatter."""
         super().__init__(*args, **kwargs)
         self._show_host_fields = show_host_fields
+        self._show_trace_fields = show_trace_fields
 
     def _context_text(self, record: logging.LogRecord) -> str:
         """Return the ``[key=value]`` text for the context fields of ``record``."""
-        known = _REQUEST_FIELDS + _HOST_FIELDS
+        known = _REQUEST_FIELDS + _HOST_FIELDS + _TRACE_FIELDS
         names = list(_REQUEST_FIELDS)
         if self._show_host_fields:
             names.extend(_HOST_FIELDS)
+        if self._show_trace_fields:
+            names.extend(_TRACE_FIELDS)
         names.extend(
             name
             for name in record.__dict__
@@ -315,6 +415,9 @@ def _build_console_formatter(
             whether it is a terminal. ``None`` skips that check.
         show_host_fields: Show ``hostname``, ``env`` and ``pid``. They are
             off by default on the console, where they rarely change.
+
+    Trace ids are never shown on the console: they are long, and they are
+    for finding a record in a log store, which reads the file or JSON.
     """
     return SmartFieldFormatter(
         fmt=f"%({COLOUR_TIMESTAMP})s%(asctime)s%(reset)s "
@@ -333,6 +436,7 @@ def _build_console_formatter(
         stream=stream,
         no_color=os.environ.get("TERM") == "dumb",
         show_host_fields=show_host_fields,
+        show_trace_fields=False,
     )
 
 
@@ -343,16 +447,22 @@ class ContextFilter(logging.Filter):
     ``extra=`` or by :class:`ContextualLoggerAdapter`) take precedence over
     the global context.
 
+    When ``opentelemetry-api`` is installed and a span is active, the record
+    also gets ``trace_id`` (32 hex digits) and ``span_id`` (16 hex digits),
+    so log lines can be matched to traces.
+
     Args:
         use_emoji: Set ``record.ctxlogkit_emoji`` to the level's emoji (preceded by a
             space, so that it lines up after the level name). When false the
             field is empty.
+        trace_ids: Add the OpenTelemetry trace and span ids.
     """
 
-    def __init__(self, use_emoji: bool = True) -> None:
-        """Create the filter, optionally without level emoji."""
+    def __init__(self, use_emoji: bool = True, trace_ids: bool = True) -> None:
+        """Create the filter, optionally without level emoji or trace ids."""
         super().__init__()
         self._use_emoji = use_emoji
+        self._trace_ids = trace_ids and otel_trace is not None
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Add the context fields and emoji to ``record`` and accept it."""
@@ -360,6 +470,13 @@ class ContextFilter(logging.Filter):
         for k, v in context.items():
             if not hasattr(record, k):
                 setattr(record, k, v)
+        if self._trace_ids:
+            span_context = otel_trace.get_current_span().get_span_context()
+            if span_context.is_valid:
+                if not hasattr(record, "trace_id"):
+                    record.trace_id = f"{span_context.trace_id:032x}"
+                if not hasattr(record, "span_id"):
+                    record.span_id = f"{span_context.span_id:016x}"
         record.ctxlogkit_emoji = (
             f" {_LEVEL_EMOJI[record.levelname]}"
             if self._use_emoji and record.levelname in _LEVEL_EMOJI
@@ -574,6 +691,83 @@ def _reset_logger(logger: logging.Logger) -> None:
         logger.removeHandler(handler)
         handler.close()
     _stop_listener(logger)
+    _release_hooks(logger.name)
+
+
+# Hooks installed by ``capture_exceptions`` and ``capture_warnings``: for each
+# kind, the logger that owns it, our hook, and what was there before.
+_hooks: dict[str, tuple[str, Any, Any]] = {}
+
+_HOOK_ATTRIBUTES: dict[str, tuple[Any, str]] = {
+    "excepthook": (sys, "excepthook"),
+    "threading": (threading, "excepthook"),
+    "warnings": (warnings, "showwarning"),
+}
+
+
+def _install_hook(kind: str, logger: logging.Logger, hook: Any) -> Any:
+    """Install ``hook`` for ``kind`` on behalf of ``logger`` and return the original."""
+    owner, attribute = _HOOK_ATTRIBUTES[kind]
+    original = _hooks[kind][2] if kind in _hooks else getattr(owner, attribute)
+    setattr(owner, attribute, hook)
+    _hooks[kind] = (logger.name, hook, original)
+    return original
+
+
+def _release_hooks(logger_name: str) -> None:
+    """Put back the hooks that ``logger_name`` installed, unless someone replaced them."""
+    for kind, (name, hook, original) in list(_hooks.items()):
+        if name != logger_name:
+            continue
+        owner, attribute = _HOOK_ATTRIBUTES[kind]
+        if getattr(owner, attribute) is hook:
+            setattr(owner, attribute, original)
+        del _hooks[kind]
+
+
+def _capture_exceptions(logger: logging.Logger) -> None:
+    """Log uncaught exceptions of the main thread and of other threads through ``logger``."""
+    original_excepthook: Callable[..., Any] = sys.excepthook
+
+    def excepthook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            original_excepthook(exc_type, exc, tb)
+            return
+        logger.critical("Uncaught exception", exc_info=(exc_type, exc, tb))
+
+    original_excepthook = _install_hook("excepthook", logger, excepthook)
+
+    def thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        name = args.thread.name if args.thread is not None else "unknown"
+        logger.critical(
+            "Uncaught exception in thread %s",
+            name,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),  # type: ignore[arg-type]
+        )
+
+    _install_hook("threading", logger, thread_excepthook)
+
+
+def _capture_warnings(logger: logging.Logger) -> None:
+    """Log :mod:`warnings` through ``logger`` instead of printing them."""
+    original_showwarning: Callable[..., Any] = warnings.showwarning
+
+    def showwarning(
+        message: Warning | str,
+        category: type[Warning],
+        filename: str,
+        lineno: int,
+        file: IO[str] | None = None,
+        line: str | None = None,
+    ) -> None:
+        if file is not None:  # an explicit destination, as logging.captureWarnings does
+            original_showwarning(message, category, filename, lineno, file, line)
+            return
+        logger.warning("%s:%s: %s: %s", filename, lineno, category.__name__, message)
+
+    original_showwarning = _install_hook("warnings", logger, showwarning)
 
 
 def shutdown_logging() -> None:
@@ -730,6 +924,10 @@ def setup_logging(
     redact_keys: Iterable[str] | None = None,
     redact_patterns: Iterable[str | re.Pattern[str]] | None = None,
     show_host_fields: bool = False,
+    trace_ids: bool = True,
+    levels: Mapping[str, str | int] | None = None,
+    capture_exceptions: bool = False,
+    capture_warnings: bool = False,
 ) -> logging.Logger:
     """Configure and return a logger with console, file, JSON and syslog output.
 
@@ -809,6 +1007,19 @@ def setup_logging(
         show_host_fields: Show ``hostname``, ``env`` and ``pid`` in the
             verbose console layout. The plain-text file and syslog always show
             them, and JSON always includes them.
+        trace_ids: Add ``trace_id`` and ``span_id`` from the active
+            OpenTelemetry span, when ``opentelemetry-api`` is installed. They
+            appear in the file, syslog and JSON outputs, not on the console.
+        levels: Levels for other loggers, usually noisy libraries, for
+            example ``{"urllib3": "WARNING"}``. Each named logger gets that
+            level wherever its records go.
+        capture_exceptions: Log uncaught exceptions, in the main thread and in
+            other threads, at CRITICAL level with their traceback through this
+            logger, in place of Python's printout. ``KeyboardInterrupt`` is left
+            to Python. Calling ``setup_logging()`` again for this logger
+            without it restores the previous hooks.
+        capture_warnings: Log :mod:`warnings` at WARNING level through this
+            logger, in place of printing them to ``stderr``.
 
     Returns:
         The configured :class:`logging.Logger`.
@@ -875,7 +1086,7 @@ def setup_logging(
         syslog_handler.setFormatter(syslog_formatter)
         handlers.append(syslog_handler)
 
-    filters: list[logging.Filter] = [ContextFilter(use_emoji=use_emoji)]
+    filters: list[logging.Filter] = [ContextFilter(use_emoji=use_emoji, trace_ids=trace_ids)]
     if redact_keys or redact_patterns:
         filters.append(RedactionFilter(redact_keys or (), redact_patterns or ()))
     if use_queue:
@@ -885,6 +1096,15 @@ def setup_logging(
             for log_filter in filters:
                 handler.addFilter(log_filter)
             logger.addHandler(handler)
+
+    for other_name, other_level in (levels or {}).items():
+        logging.getLogger(other_name).setLevel(
+            other_level.upper() if isinstance(other_level, str) else other_level
+        )
+    if capture_exceptions:
+        _capture_exceptions(logger)
+    if capture_warnings:
+        _capture_warnings(logger)
 
     return logger
 
@@ -948,22 +1168,98 @@ def setup_syslog_logger(
     )
 
 
-def log_duration(
-    logger: LoggerLike, level: str = "info"
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Return a decorator that logs how long the decorated function takes.
+class _Duration:
+    """Timer returned by :func:`log_duration`: a decorator and a context manager."""
+
+    def __init__(self, logger: LoggerLike, level: int, name: str | None) -> None:
+        self._logger = logger
+        self._level = level
+        self._name = name
+        self._starts: list[float] = []
+
+    def _emit(self, label: str, failed: bool, start: float, stacklevel: int) -> None:
+        duration = time.perf_counter() - start
+        outcome = "failed after" if failed else "took"
+        self._logger.log(
+            self._level,
+            "%s %s %.4f seconds",
+            label,
+            outcome,
+            duration,
+            stacklevel=stacklevel + 1,
+        )
+
+    def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
+        """Decorate ``func``, a plain or an ``async`` function."""
+        label = self._name or func.__name__
+        if inspect.iscoroutinefunction(func):
+
+            @wraps(func)
+            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                start = time.perf_counter()
+                failed = False
+                try:
+                    return await func(*args, **kwargs)
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    # stacklevel=2 attributes the record to the code that called
+                    # the decorated function rather than to this wrapper.
+                    self._emit(label, failed, start, stacklevel=2)
+
+            return async_wrapper  # type: ignore[return-value]
+
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            start = time.perf_counter()
+            failed = False
+            try:
+                return func(*args, **kwargs)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                self._emit(label, failed, start, stacklevel=2)
+
+        return wrapper
+
+    def __enter__(self) -> None:
+        """Start timing a ``with`` block."""
+        self._starts.append(time.perf_counter())
+
+    def __exit__(self, exc_type: type[BaseException] | None, *rest: object) -> None:
+        """Log how long the block took, attributed to the ``with`` statement."""
+        self._emit(self._name or "block", exc_type is not None, self._starts.pop(), stacklevel=2)
+
+
+def log_duration(logger: LoggerLike, level: str = "info", name: str | None = None) -> _Duration:
+    """Log how long a function, or a ``with`` block, takes.
+
+    Use it as a decorator, on plain and ``async`` functions, or as a context
+    manager::
+
+        @log_duration(logger)
+        async def fetch(): ...        # "fetch took 0.2500 seconds"
+
+        with log_duration(logger, name="import"):
+            run_import()              # "import took 1.2000 seconds"
 
     The duration is measured with :func:`time.perf_counter`, a monotonic clock,
-    and is logged even when the function raises (the exception is re-raised
-    unchanged).
+    and is logged even when the code raises, as ``failed after`` (the
+    exception is re-raised unchanged). For a coroutine function the time runs
+    until the coroutine finishes, not until it is created. The record carries
+    the location of the call, or of the ``with`` statement.
 
     Args:
         logger: Logger, or adapter, used for the message.
         level: Level name for the message, for example ``"debug"``. It is
-            checked when the decorator is created, not on the first call.
+            checked when ``log_duration`` is called, not on the first use.
+        name: Label for the message. Defaults to the function's name, or to
+            ``"block"`` for a ``with`` block.
 
     Returns:
-        A decorator for functions.
+        An object that is both a decorator and a context manager.
 
     Raises:
         ValueError: If ``level`` is not a known logging level name.
@@ -971,33 +1267,7 @@ def log_duration(
     numeric_level = logging.getLevelName(level.upper())
     if not isinstance(numeric_level, int):
         raise ValueError(f"Unknown logging level: {level!r}")
-
-    def decorator(func: Callable[P, R]) -> Callable[P, R]:
-        @wraps(func)
-        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            start = time.perf_counter()
-            outcome = "took"
-            try:
-                return func(*args, **kwargs)
-            except BaseException:
-                outcome = "failed after"
-                raise
-            finally:
-                duration = time.perf_counter() - start
-                # stacklevel=2 attributes the record to the code that called the
-                # decorated function rather than to this wrapper.
-                logger.log(
-                    numeric_level,
-                    "%s %s %.4f seconds",
-                    func.__name__,
-                    outcome,
-                    duration,
-                    stacklevel=2,
-                )
-
-        return wrapper
-
-    return decorator
+    return _Duration(logger, numeric_level, name)
 
 
 class _TqdmStream:
@@ -1038,7 +1308,11 @@ def _console_through_tqdm(logger: LoggerLike) -> Iterator[None]:
 
 
 def tqdm_logging(
-    iterable: Iterable[T], logger: LoggerLike, level: str = "info", every: int | None = None
+    iterable: Iterable[T],
+    logger: LoggerLike,
+    level: str = "info",
+    every: int | None = None,
+    desc: str | None = None,
 ) -> Iterator[T]:
     """Yield the items of ``iterable`` while reporting progress.
 
@@ -1055,6 +1329,8 @@ def tqdm_logging(
         level: Name of the logger method used for those messages.
         every: Items between fallback messages. Defaults to a tenth of the
             length, so about ten messages, or to 100 without a length.
+        desc: Label for the progress bar, and in place of ``Progress`` in the
+            fallback messages.
 
     Yields:
         The items of ``iterable``, unchanged and in order.
@@ -1066,22 +1342,23 @@ def tqdm_logging(
         raise ValueError(f"every must be at least 1, got {every}")
     if tqdm:
         with _console_through_tqdm(logger):
-            yield from tqdm(iterable)
+            yield from tqdm(iterable, **({"desc": desc} if desc else {}))
         return
 
     log = getattr(logger, level)
+    label = desc or "Progress"
     total = len(iterable) if isinstance(iterable, Sized) else None
     step = every or (max(1, -(-total // 10)) if total is not None else 100)
     index = 0
     for index, item in enumerate(iterable, 1):
         if total is None:
             if index % step == 0:
-                log("Progress: %d", index)
+                log("%s: %d", label, index)
         elif index % step == 0 or index == total:
-            log("Progress: %d/%d", index, total)
+            log("%s: %d/%d", label, index, total)
         yield item
     if total is None and index % step != 0:
-        log("Progress: %d (done)", index)
+        log("%s: %d (done)", label, index)
 
 
 # Example usage

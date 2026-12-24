@@ -12,8 +12,10 @@ applications can write::
 from ctxlogkit._version import __version__
 from ctxlogkit.log_setup import (
     DEFAULT_REDACT_KEYS,
+    ContextThreadPoolExecutor,
     ContextualLoggerAdapter,
     RedactionFilter,
+    bind_context,
     clear_log_context,
     get_log_context,
     log_context,
@@ -25,12 +27,17 @@ from ctxlogkit.log_setup import (
     shutdown_logging,
     tqdm_logging,
 )
+from ctxlogkit.web import RequestIdMiddleware, WSGIRequestIdMiddleware
 
 __all__ = [
     "DEFAULT_REDACT_KEYS",
+    "ContextThreadPoolExecutor",
     "ContextualLoggerAdapter",
     "RedactionFilter",
+    "RequestIdMiddleware",
+    "WSGIRequestIdMiddleware",
     "__version__",
+    "bind_context",
     "clear_log_context",
     "get_log_context",
     "log_context",

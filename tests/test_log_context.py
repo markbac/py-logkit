@@ -225,3 +225,56 @@ def test_reserved_field_names_are_rejected_everywhere(name):
         ContextualLoggerAdapter(logging.getLogger("ctx-reserved")).with_context(**{name: "x"})
     with pytest.raises(ValueError, match=name):
         setup_logging("ctx-reserved", to_console=False, context={name: "x"})
+
+
+def test_log_context_decorates_plain_functions():
+    from ctxlogkit import log_context
+
+    @log_context(job="sync")
+    def work():
+        return get_log_context()["job"]
+
+    assert work() == "sync"
+    assert "job" not in get_log_context()
+
+
+def test_log_context_decorates_coroutine_functions_for_their_whole_run():
+    import asyncio
+
+    from ctxlogkit import log_context
+
+    @log_context(job="async")
+    async def work():
+        await asyncio.sleep(0)
+        return get_log_context()["job"]
+
+    assert asyncio.run(work()) == "async"
+
+
+def test_concurrent_decorated_coroutines_do_not_mix_their_context():
+    import asyncio
+
+    from ctxlogkit import log_context
+
+    @log_context(job="shared")
+    async def work(n):
+        with log_context(n=n):
+            await asyncio.sleep(0.01 * (3 - n))
+            return get_log_context()["n"], get_log_context()["job"]
+
+    async def main():
+        return await asyncio.gather(*(work(n) for n in range(3)))
+
+    assert asyncio.run(main()) == [(0, "shared"), (1, "shared"), (2, "shared")]
+
+
+def test_log_context_supports_async_with():
+    import asyncio
+
+    from ctxlogkit import log_context
+
+    async def main():
+        async with log_context(request_id="aw"):
+            return get_log_context()["request_id"]
+
+    assert asyncio.run(main()) == "aw"

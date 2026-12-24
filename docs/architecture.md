@@ -32,13 +32,15 @@ flowchart TB
 
 ## Public API
 
-Everything in `ctxlogkit.__all__` is public. The rest of `log_setup.py` is private, marked by a leading
-underscore.
+Everything in `ctxlogkit.__all__` is public. The rest of `log_setup.py` and `web.py` is private,
+marked by a leading underscore.
 
 | Area | Names |
 | --- | --- |
 | Configuration | `setup_logging`, `shutdown_logging`, `setup_syslog_logger` (deprecated) |
 | Context | `set_log_context`, `clear_log_context`, `get_log_context`, `log_context`, `ContextualLoggerAdapter` |
+| Threads | `bind_context`, `ContextThreadPoolExecutor` |
+| Web (`web.py`) | `RequestIdMiddleware` (ASGI), `WSGIRequestIdMiddleware` (WSGI) |
 | Filters | `RedactionFilter`, `DEFAULT_REDACT_KEYS` |
 | Helpers | `log_exception`, `log_duration`, `tqdm_logging` |
 | Metadata | `__version__` |
@@ -173,11 +175,38 @@ sequenceDiagram
 `RedactionFilter` masks fields whose name contains a configured key and, optionally, text in the
 message that matches a regular expression. It works on a copy of nested containers so the caller's
 objects are not modified, and it is idempotent, because the same record passes through it once per
-handler. Standard `LogRecord` attributes are never masked. Tracebacks are not searched.
+handler. Standard `LogRecord` attributes are never masked. Tracebacks are not searched. It never
+raises: a field it cannot search is masked whole, because a filter that raises escapes into the
+application's logging call.
+
+### Carrying the context
+
+`log_context` is a class rather than a generator, so that as a decorator it can wrap coroutine
+functions in an `async` wrapper that keeps the fields until the coroutine finishes. Each decorated
+call enters a fresh instance, so concurrent calls never share the tokens they reset.
+
+`bind_context` captures `contextvars.copy_context()` when it is called and runs every call in a copy
+of that snapshot, because one `Context` cannot be entered by two threads at once.
+`ContextThreadPoolExecutor.submit` applies it to every task.
+
+The middleware in `web.py` wraps the application call in `log_context(request_id=...)`. For ASGI the
+application runs in the same task, so the context is simply active. For WSGI the response body may
+be produced after the application returns, so each `next()` on the body, and its `close()`, runs
+inside the context again.
+
+### Trace ids, captured exceptions and warnings
+
+`ContextFilter` reads the active OpenTelemetry span, if `opentelemetry-api` is installed, and adds
+`trace_id` and `span_id`. With `use_queue` this happens on the logging thread, where the span is.
+
+`capture_exceptions` and `capture_warnings` replace `sys.excepthook`, `threading.excepthook` and
+`warnings.showwarning`. `_hooks` records, per hook, the logger that installed it, the hook itself and
+what was there before. Resetting that logger restores the original, but only if the hook in place is
+still ours, so a hook someone installed later is left alone.
 
 ## Optional dependencies
 
-`colorlog` is required. `python-json-logger` and `tqdm` are optional extras, imported inside
+`colorlog` is required. `python-json-logger`, `tqdm` and `opentelemetry-api` are optional extras, imported inside
 `try`/`except ImportError` blocks so that importing `ctxlogkit` never fails because of them. Asking for
 JSON output without the library raises an `ImportError` that names the install command.
 
@@ -186,7 +215,7 @@ JSON output without the library raises an `ImportError` that names the install c
 | Difference | Handling |
 | --- | --- |
 | Import path (`pythonjsonlogger.json` from 3.1, `pythonjsonlogger.jsonlogger` before) | Try the new path, fall back to the old |
-| Field order and the `taskName` field | `_PylogkitJsonFormatter.process_log_record` drops internal fields and puts `timestamp`, `level`, `logger` and `message` first |
+| Field order and the `taskName` field | `_CtxlogkitJsonFormatter.process_log_record` drops internal fields and puts `timestamp`, `level`, `logger` and `message` first |
 | `rename_fields` for `asctime`, `levelname` and `name` | Passed explicitly, so the output keys are stable |
 
 CI runs the tests against the latest release, against 2.0.7, and with neither extra installed.

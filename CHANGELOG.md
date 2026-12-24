@@ -6,7 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Added
+
+- `RequestIdMiddleware` (ASGI) and `WSGIRequestIdMiddleware` (WSGI) set `request_id` in the log
+  context for each request, from the `X-Request-ID` header or a new random id, and echo it in
+  the response.
+- `bind_context()` and `ContextThreadPoolExecutor` carry the log context into other threads.
+- `setup_logging(capture_exceptions=True)` logs uncaught exceptions of every thread, and
+  `capture_warnings=True` logs `warnings`, through the configured handlers.
+- `setup_logging(levels={...})` sets the levels of other loggers, such as noisy libraries.
+- OpenTelemetry `trace_id` and `span_id` on records logged inside a span, with the new `otel`
+  extra. `trace_ids=False` turns them off.
+- `log_duration` also works as a `with` block and takes `name=`.
+- `log_context` also decorates functions, `async` ones included, and supports `async with`.
+- `tqdm_logging(desc=...)` labels the bar and the fallback messages.
+
 ### Fixed
+
+- `log_duration` on an `async def` timed only the creation of the coroutine, so it always logged
+  about zero seconds. It now times the coroutine until it finishes.
 
 - Redaction no longer crashes the logging call when a field holds a named tuple, or another
   container it cannot rebuild. The filter now never raises: a field it cannot search is masked

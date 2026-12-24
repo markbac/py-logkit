@@ -96,3 +96,22 @@ def test_console_records_go_through_tqdm_write_and_keep_filters():
 
     assert handler.stream is stream
     assert "password is ***" in stream.getvalue()
+
+
+def test_fallback_uses_desc_as_the_label(monkeypatch, caplog):
+    monkeypatch.setattr(log_setup, "tqdm", None)
+    with caplog.at_level(logging.INFO, logger=LOGGER.name):
+        list(tqdm_logging([1], LOGGER, desc="Orders"))
+    assert [r.getMessage() for r in caplog.records] == ["Orders: 1/1"]
+
+
+def test_desc_is_passed_to_tqdm(monkeypatch):
+    calls = []
+
+    def fake_tqdm(iterable, **kwargs):
+        calls.append(kwargs)
+        return iter(iterable)
+
+    monkeypatch.setattr(log_setup, "tqdm", fake_tqdm)
+    list(tqdm_logging([1], LOGGER, desc="Orders"))
+    assert calls == [{"desc": "Orders"}]
