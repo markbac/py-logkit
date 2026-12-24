@@ -35,7 +35,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With tqdm installed, `tqdm_logging` prints console records from the logger above the progress
   bar instead of breaking it. Without tqdm it logs about ten progress lines rather than one per
   item; `every=` sets the interval.
-- CI tests Python 3.10 as well as 3.14.
 
 - **Breaking:** the project is renamed from `pylogkit` to `ctxlogkit`, for both the distribution
   and the import package. The old name on PyPI belongs to an unrelated project. Replace
